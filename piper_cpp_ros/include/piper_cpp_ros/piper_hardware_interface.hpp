@@ -149,6 +149,8 @@ private:
     bool first_cpv_frame_ = true;
     double since_mode_frame_ = 0.0;
     int consecutive_tx_failures_ = 0;
+    std::array<double, kArmJoints> disabled_since_{}; ///< wall time a drive first read disabled, 0 = enabled
+    static constexpr double kDisabledDebounce = 0.1;  ///< s a drive may read disabled before it is a fault
 
     std::atomic<bool> active_{false};
 };

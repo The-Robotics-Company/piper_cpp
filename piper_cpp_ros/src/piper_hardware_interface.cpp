@@ -395,6 +395,7 @@ hardware_interface::CallbackReturn PiperHardware::on_activate(const rclcpp_lifec
     mode_dirty_ = true;
     first_cpv_frame_ = true;
     consecutive_tx_failures_ = 0;
+    disabled_since_.fill(0.0);
     active_.store(true, std::memory_order_release);
     RCLCPP_INFO(logger(), "Active, mode %s, holding the current pose", toString(mode_));
     return hardware_interface::CallbackReturn::SUCCESS;
@@ -645,18 +646,45 @@ hardware_interface::return_type PiperHardware::read(const rclcpp::Time&, const r
         fault = armStatusFault(status.value);
     }
     const auto low = piper_->getArmLowSpeedFeedbacks();
+    int fault_joint = -1;
+    unsigned fault_code = 0;
     if (low.is_valid && !fault)
     {
-        for (const auto& drive : low.value.low_spd_feedbacks)
-            if ((fault = driveFault(drive, active)))
+        const double now = wallNow();
+        for (std::size_t j = 0; j < kArmJoints; ++j)
+        {
+            const auto& drive = low.value.low_spd_feedbacks[j];
+            // Hard faults stop at once. A drive reading de-energised is only a fault once it has
+            // stayed so for a moment: a single status frame with the enable bit clear was seen
+            // on S-V1.8-9 while the drive kept holding.
+            const char* f = driveFault(drive, false);
+            if (!f && active && !drive.foc_status.driver_enable_status)
+            {
+                if (disabled_since_[j] == 0.0)
+                    disabled_since_[j] = now;
+                else if (now - disabled_since_[j] > kDisabledDebounce)
+                    f = "drive de-energised";
+            }
+            else if (drive.foc_status.driver_enable_status)
+                disabled_since_[j] = 0.0;
+            if (f)
+            {
+                fault = f;
+                fault_joint = static_cast<int>(j) + 1;
+                fault_code = drive.foc_status_code;
                 break;
+            }
+        }
     }
     gpio_fault_ = fault ? 1.0 : 0.0;
     gpio_drive_mode_ = static_cast<double>(mode_);
     gpio_tx_dropped_ = static_cast<double>(piper_->txDropped());
     if (active && fault)
     {
-        RCLCPP_ERROR(logger(), "Stopping: %s", fault);
+        if (fault_joint > 0)
+            RCLCPP_ERROR(logger(), "Stopping: joint %d %s (drive status 0x%02X)", fault_joint, fault, fault_code);
+        else
+            RCLCPP_ERROR(logger(), "Stopping: %s", fault);
         return hardware_interface::return_type::ERROR;
     }
 
