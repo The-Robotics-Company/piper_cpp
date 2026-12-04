@@ -2,6 +2,7 @@
 #define PIPER_CPP_STD_CAN_INTERFACE_H
 
 #include "piper_cpp/can_utils.h"
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -225,6 +226,22 @@ public:
         return write(sock_, &frame, sizeof(frame)) > 0;
     }
 
+    /// Send one frame without blocking and without allocating, for control loops. A full
+    /// transmit queue (EAGAIN/ENOBUFS) returns false and counts as a dropped frame rather than
+    /// stalling the caller.
+    bool sendFrame(const struct can_frame& frame)
+    {
+        if (sock_ < 0)
+            return false;
+        if (::send(sock_, &frame, sizeof(frame), MSG_DONTWAIT | MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(frame)))
+            return true;
+        tx_dropped_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    /// Frames `sendFrame()` could not queue since construction.
+    uint64_t txDropped() const { return tx_dropped_.load(std::memory_order_relaxed); }
+
     static std::vector<std::string> getCanPorts()
     {
         std::vector<std::string> ports;
@@ -273,6 +290,7 @@ private:
     {
     };
     CanCallback callback_;
+    std::atomic<uint64_t> tx_dropped_{0};
 };
 
 } // namespace piper_cpp

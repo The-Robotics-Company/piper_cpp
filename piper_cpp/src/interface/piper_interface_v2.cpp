@@ -503,13 +503,9 @@ bool PiperInterfaceV2::sendPiperMsg(const PiperMessage &msg)
         std::cerr << "Error: Failed to encode Piper message.\n";
         return false;
     }
-    std::vector<uint8_t> data(tx.data, tx.data + tx.can_dlc);
-    if (!arm_can_->sendCanMessage(tx.can_id, data))
-    {
-        std::cerr << "Error: Failed to send CAN message.\n";
-        return false;
-    }
-    return true;
+    // Non-blocking and allocation-free: this runs inside control loops. A dropped frame is
+    // counted by the transport (see `txDropped()`) and reported to the caller via `false`.
+    return arm_can_->sendFrame(tx);
 }
 
 bool PiperInterfaceV2::enableRobot()

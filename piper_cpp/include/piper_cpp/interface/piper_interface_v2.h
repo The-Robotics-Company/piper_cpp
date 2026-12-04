@@ -543,6 +543,9 @@ public:
     /// The arm must be in `MoveMode::MoveCPV`. Does not apply model sign rules (see ArmProfile).
     bool controlJointCpvPosition(uint8_t joint, double pos_rad);
 
+    /// Frames dropped because the CAN transmit queue was full.
+    uint64_t txDropped() const { return arm_can_ ? arm_can_->txDropped() : 0; }
+
     /// Latest CPV reply for `joint` (1-6).
     CpvReply getCpvReply(uint8_t joint) const;
 
