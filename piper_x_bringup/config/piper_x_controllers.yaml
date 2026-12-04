@@ -1,0 +1,57 @@
+# Controllers for one PiPER-X. The hardware picks its drive mode from what the active controller
+# claims (see piper_cpp_ros/PiperHardware):
+#   arm_controller            position              -> CPV, firmware position servo (default)
+#   arm_position_controller   position (streamed)   -> CPV, for policies sending targets per tick
+#   arm_compliant_controller  position + velocity   -> MIT impedance, default kp/kd + gravity
+#   arm_effort_controller     effort                -> MIT torque + gravity; zero effort floats the arm
+# Only one arm controller may be active at a time.
+controller_manager:
+  ros__parameters:
+    update_rate: 200
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+    arm_position_controller:
+      type: forward_command_controller/ForwardCommandController
+    arm_compliant_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+    arm_effort_controller:
+      type: forward_command_controller/ForwardCommandController
+    gripper_controller:
+      type: forward_command_controller/ForwardCommandController
+
+arm_controller:
+  ros__parameters:
+    joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_partial_joints_goal: false
+    constraints:
+      goal_time: 0.5
+      stopped_velocity_tolerance: 0.05
+
+arm_position_controller:
+  ros__parameters:
+    joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    interface_name: position
+
+arm_compliant_controller:
+  ros__parameters:
+    joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    command_interfaces: [position, velocity]
+    state_interfaces: [position, velocity]
+    constraints:
+      goal_time: 0.5
+      stopped_velocity_tolerance: 0.05
+
+arm_effort_controller:
+  ros__parameters:
+    joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    interface_name: effort
+
+gripper_controller:
+  ros__parameters:
+    joints: [gripper]
+    interface_name: position

@@ -50,10 +50,10 @@ jobs:
         shell: bash
         run: |
           source /opt/ros/jazzy/setup.bash
-          colcon build --packages-up-to piper_cpp_ros piper_cpp_moveit piper_x_description --event-handlers console_cohesion+
+          colcon build --packages-up-to piper_cpp_ros piper_cpp_moveit piper_x_description piper_x_bringup --event-handlers console_cohesion+
       - name: Test
         shell: bash
         run: |
           source /opt/ros/jazzy/setup.bash
-          colcon test --packages-select piper_cpp piper_cpp_ros piper_cpp_moveit piper_x_description --event-handlers console_cohesion+
+          colcon test --packages-select piper_cpp piper_cpp_ros piper_cpp_moveit piper_x_description piper_x_bringup --event-handlers console_cohesion+
           colcon test-result --verbose
