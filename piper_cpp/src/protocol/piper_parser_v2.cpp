@@ -25,6 +25,13 @@ static uint8_t requiredDlc(CanIDPiper id)
         return 2;
     case CanIDPiper::ARM_FIRMWARE_READ:
         return 0; // variable-length text chunk, copied by DLC
+    case CanIDPiper::ARM_CPV_PARAM_1:
+    case CanIDPiper::ARM_CPV_PARAM_2:
+    case CanIDPiper::ARM_CPV_PARAM_3:
+    case CanIDPiper::ARM_CPV_PARAM_4:
+    case CanIDPiper::ARM_CPV_PARAM_5:
+    case CanIDPiper::ARM_CPV_PARAM_6:
+        return 1; // a write acknowledgement is the single byte 0xAC; the decoder checks the rest
     default:
         return 8;
     }
@@ -281,6 +288,39 @@ bool PiperParserV2::decodeMessage(const struct can_frame &rx_frame, double times
         break;
     }
 
+    // ----- CPV parameter reply / echo (0x181-0x186) -----
+    case CanIDPiper::ARM_CPV_PARAM_1:
+    case CanIDPiper::ARM_CPV_PARAM_2:
+    case CanIDPiper::ARM_CPV_PARAM_3:
+    case CanIDPiper::ARM_CPV_PARAM_4:
+    case CanIDPiper::ARM_CPV_PARAM_5:
+    case CanIDPiper::ARM_CPV_PARAM_6:
+    {
+        auto &cpv = msg.cpv_param;
+        cpv = ArmMsgCpvParam{};
+        if (rx_frame.can_dlc == 1)
+        {
+            if (data[0] != 0xAC)
+            {
+                msg.type = ArmMsgType::Unknown;
+                return false;
+            }
+            cpv.mode = 'w';
+            cpv.write_ack = true;
+            break;
+        }
+        const auto param = cpvParamFromCode(static_cast<char>(data[1]), static_cast<char>(data[2]));
+        if (rx_frame.can_dlc < 7 || !param)
+        {
+            msg.type = ArmMsgType::Unknown;
+            return false;
+        }
+        cpv.mode = static_cast<char>(data[0]);
+        cpv.param = *param;
+        cpv.value = bytesToInt32(&data[3]);
+        break;
+    }
+
     // ----- Instruction Response (0x476) -----
     case CanIDPiper::ARM_INSTRUCTION_RESPONSE_CONFIG:
     {
@@ -475,6 +515,35 @@ bool PiperParserV2::encodeMessage(const PiperMessage &msg, struct can_frame &tx_
                       0x0F;
         tx_frame.data[7] = ((mit.t_ref & 0x0F) << 4) | (crc & 0x0F);
         break;
+    }
+
+    // --- CPV parameter write / read (0x181-0x186) ---
+    case ArmMsgType::CpvParam1:
+    case ArmMsgType::CpvParam2:
+    case ArmMsgType::CpvParam3:
+    case ArmMsgType::CpvParam4:
+    case ArmMsgType::CpvParam5:
+    case ArmMsgType::CpvParam6:
+    {
+        const auto &cpv = msg.cpv_param;
+        if (cpv.mode != 'w' && cpv.mode != 'r')
+        {
+            ret = false;
+            break;
+        }
+        const auto code = cpvParamCode(cpv.param);
+        std::memset(tx_frame.data, 0, 8);
+        tx_frame.data[0] = static_cast<uint8_t>(cpv.mode);
+        tx_frame.data[1] = static_cast<uint8_t>(code[0]);
+        tx_frame.data[2] = static_cast<uint8_t>(code[1]);
+        const uint32_t v = static_cast<uint32_t>(cpv.value);
+        tx_frame.data[3] = (v >> 24) & 0xFF;
+        tx_frame.data[4] = (v >> 16) & 0xFF;
+        tx_frame.data[5] = (v >> 8) & 0xFF;
+        tx_frame.data[6] = v & 0xFF;
+        setCommandHeader(msg.type, tx_frame);
+        tx_frame.can_dlc = 7;
+        return true;
     }
 
     // --- Firmware Read ---

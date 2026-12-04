@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -326,6 +327,52 @@ struct ArmMsgAllJointMitCtrl
         return oss.str();
     }
 };
+
+// The structs from here on sit in the global namespace upstream; the CPV additions do not.
+namespace piper_cpp
+{
+
+/// CPV parameter codes (two ASCII characters on the wire). CPV (MOVE CPV, move mode 0x05) is
+/// the drives' own position/velocity servo, fed one parameter write per joint per tick.
+enum class CpvParamType : uint8_t
+{
+    Position,        ///< "po": target position, 0.001 deg
+    Speed,           ///< "sp": velocity reference, 0.001 rad/s
+    Acceleration,    ///< "ac": 0.01 rad/s^2
+    Deceleration,    ///< "dc": 0.01 rad/s^2
+    ContourVelocity, ///< "vv": velocity budget, 0.001 rad/s; 0 means the joint never moves
+    PositionGain,    ///< "pp": 0.01
+    VelocityKp,      ///< "kp": 0.01
+    VelocityKi,      ///< "ki": 0.01
+};
+
+/// Two-character wire code for a CPV parameter, e.g. {'p','o'}.
+std::array<char, 2> cpvParamCode(CpvParamType type);
+/// Inverse of `cpvParamCode`; nothing for an unknown code.
+std::optional<CpvParamType> cpvParamFromCode(char a, char b);
+
+/// CPV parameter frame (CAN IDs 0x181-0x186, one per joint, same ID both ways). A host frame is
+/// 7 bytes: mode ('w' write / 'r' read), the 2-char parameter code, a big-endian int32 value.
+/// The arm answers a read with mode 'a' and the value, and acknowledges a write with a single
+/// byte 0xAC (`write_ack`).
+struct ArmMsgCpvParam
+{
+    char mode = 'r';
+    CpvParamType param = CpvParamType::Position;
+    int32_t value = 0;
+    bool write_ack = false; ///< Reply only: the frame was the 1-byte write acknowledgement.
+
+    std::string toString() const
+    {
+        std::ostringstream oss;
+        const auto code = cpvParamCode(param);
+        oss << "ArmMsgCpvParam(mode: " << mode << ", param: " << code[0] << code[1] << ", value: " << value
+            << ", write_ack: " << write_ack << ")";
+        return oss.str();
+    }
+};
+
+} // namespace piper_cpp
 
 /// Leader/follower (master/slave) mode configuration payload (CAN ID 0x470).
 struct ArmMsgMasterSlaveModeConfig

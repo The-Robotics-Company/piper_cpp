@@ -68,6 +68,7 @@ struct PiperMessage
     ArmMsgCurrentEndVelAccParam arm_end_vel_acc_param_config;
     ArmMsgCrashProtectionRatingConfig arm_crash_protection_rating_config;
     ArmMsgGripperTeachingPendantParam arm_gripper_teaching_param_config;
+    ArmMsgCpvParam cpv_param; ///< CpvParam1..6, both directions
 
     std::vector<uint8_t> firmware_data; // for firmware binary
 

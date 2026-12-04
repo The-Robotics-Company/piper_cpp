@@ -385,6 +385,28 @@ void PiperInterfaceV2::parseCANFrame(const struct can_frame &frame, double times
                 firmware_data_.insert(firmware_data_.end(), msg.firmware_data.begin(), msg.firmware_data.end());
             break;
         }
+        case ArmMsgType::CpvParam1:
+        case ArmMsgType::CpvParam2:
+        case ArmMsgType::CpvParam3:
+        case ArmMsgType::CpvParam4:
+        case ArmMsgType::CpvParam5:
+        case ArmMsgType::CpvParam6:
+        {
+            // Our own 'w'/'r' frames come back on a loopback bus; only the arm's answers count.
+            if (msg.cpv_param.write_ack || msg.cpv_param.mode == 'a')
+            {
+                const size_t idx = static_cast<size_t>(msg.type) - static_cast<size_t>(ArmMsgType::CpvParam1);
+                {
+                    std::lock_guard<std::mutex> lock(cpv_mutex_);
+                    auto &reply = cpv_replies_[idx];
+                    reply.msg = msg.cpv_param;
+                    reply.timestamp = msg.timestamp;
+                    ++reply.seq;
+                }
+                cpv_cv_.notify_all();
+            }
+            break;
+        }
         case ArmMsgType::InstructionResponseConfig:
         {
             arm_instruction_response_.set(msg.arm_set_instruction_response, msg.timestamp);
@@ -922,6 +944,89 @@ bool PiperInterfaceV2::waitForMotorLimits(std::chrono::milliseconds timeout, std
         }
     }
     return true;
+}
+
+bool PiperInterfaceV2::sendCpvParam(uint8_t joint, char mode, CpvParamType param, int32_t value)
+{
+    if (joint < 1 || joint > 6 || (mode != 'w' && mode != 'r'))
+        return false;
+    PiperMessage msg;
+    msg.type = static_cast<ArmMsgType>(static_cast<int>(ArmMsgType::CpvParam1) + (joint - 1));
+    msg.cpv_param.mode = mode;
+    msg.cpv_param.param = param;
+    msg.cpv_param.value = value;
+    return sendPiperMsg(msg);
+}
+
+bool PiperInterfaceV2::controlJointCpvPosition(uint8_t joint, double pos_rad)
+{
+    if (!std::isfinite(pos_rad))
+        return false;
+    constexpr double rad_to_mdeg = 180000.0 / 3.14159265358979323846;
+    const double mdeg = pos_rad * rad_to_mdeg;
+    if (std::abs(mdeg) > 2.0e9)
+        return false;
+    return sendCpvParam(joint, 'w', CpvParamType::Position, static_cast<int32_t>(std::lround(mdeg)));
+}
+
+PiperInterfaceV2::CpvReply PiperInterfaceV2::getCpvReply(uint8_t joint) const
+{
+    if (joint < 1 || joint > 6)
+        return {};
+    std::lock_guard<std::mutex> lock(cpv_mutex_);
+    return cpv_replies_[joint - 1];
+}
+
+std::optional<PiperInterfaceV2::CpvReply> PiperInterfaceV2::waitCpvReply(
+    uint8_t joint, uint64_t after_seq, std::chrono::milliseconds timeout,
+    bool (*accept)(const ArmMsgCpvParam &, CpvParamType), CpvParamType param
+) const
+{
+    std::unique_lock<std::mutex> lock(cpv_mutex_);
+    const auto &reply = cpv_replies_[joint - 1];
+    uint64_t seen = after_seq;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true)
+    {
+        if (!cpv_cv_.wait_until(lock, deadline, [&] { return reply.seq != seen; }))
+            return std::nullopt;
+        seen = reply.seq;
+        if (accept(reply.msg, param))
+            return reply;
+    }
+}
+
+std::optional<int32_t> PiperInterfaceV2::readCpvParam(
+    uint8_t joint, CpvParamType param, std::chrono::milliseconds timeout
+)
+{
+    if (joint < 1 || joint > 6)
+        return std::nullopt;
+    const uint64_t before = getCpvReply(joint).seq;
+    if (!sendCpvParam(joint, 'r', param))
+        return std::nullopt;
+    const auto reply = waitCpvReply(
+        joint, before, timeout,
+        [](const ArmMsgCpvParam &m, CpvParamType p) { return m.mode == 'a' && m.param == p; }, param
+    );
+    if (!reply)
+        return std::nullopt;
+    return reply->msg.value;
+}
+
+bool PiperInterfaceV2::writeCpvParam(
+    uint8_t joint, CpvParamType param, int32_t value, std::chrono::milliseconds timeout
+)
+{
+    if (joint < 1 || joint > 6)
+        return false;
+    const uint64_t before = getCpvReply(joint).seq;
+    if (!sendCpvParam(joint, 'w', param, value))
+        return false;
+    return waitCpvReply(
+               joint, before, timeout, [](const ArmMsgCpvParam &m, CpvParamType) { return m.write_ack; }, param
+    )
+        .has_value();
 }
 
 bool PiperInterfaceV2::sendFirmwareQuery()

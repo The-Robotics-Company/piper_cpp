@@ -88,6 +88,14 @@ enum class ArmMsgType : uint16_t
     IKJointFeedback12,
     IKJointFeedback34,
     IKJointFeedback56,
+
+    // ---- CPV parameter write/query and reply, one ID per joint (same ID both directions) ----
+    CpvParam1,
+    CpvParam2,
+    CpvParam3,
+    CpvParam4,
+    CpvParam5,
+    CpvParam6,
 };
 
 /// Wire-level CAN identifiers used by the Piper protocol. Each value is the actual numeric ID
@@ -123,6 +131,13 @@ enum class CanIDPiper : uint16_t
     ARM_JOINT_MIT_CTRL_4 = 0x15D,
     ARM_JOINT_MIT_CTRL_5 = 0x15E,
     ARM_JOINT_MIT_CTRL_6 = 0x15F,
+
+    ARM_CPV_PARAM_1 = 0x181, ///< CPV setting/query for joint 1; the reply uses the same ID.
+    ARM_CPV_PARAM_2 = 0x182,
+    ARM_CPV_PARAM_3 = 0x183,
+    ARM_CPV_PARAM_4 = 0x184,
+    ARM_CPV_PARAM_5 = 0x185,
+    ARM_CPV_PARAM_6 = 0x186,
 
     ARM_MASTER_SLAVE_MODE_CONFIG = 0x470,
     ARM_MOTOR_ENABLE_DISABLE_CONFIG = 0x471,

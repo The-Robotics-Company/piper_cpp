@@ -1,4 +1,5 @@
 #include "piper_cpp/types/core.h"
+#include "piper_cpp/types/control.h"
 #include <stdexcept>
 
 namespace piper_cpp
@@ -134,6 +135,18 @@ CanIDPiper msgTypeToCanId(ArmMsgType type)
         return CanIDPiper::ARM_IK_JOINT_FEEDBACK_34;
     case ArmMsgType::IKJointFeedback56:
         return CanIDPiper::ARM_IK_JOINT_FEEDBACK_56;
+    case ArmMsgType::CpvParam1:
+        return CanIDPiper::ARM_CPV_PARAM_1;
+    case ArmMsgType::CpvParam2:
+        return CanIDPiper::ARM_CPV_PARAM_2;
+    case ArmMsgType::CpvParam3:
+        return CanIDPiper::ARM_CPV_PARAM_3;
+    case ArmMsgType::CpvParam4:
+        return CanIDPiper::ARM_CPV_PARAM_4;
+    case ArmMsgType::CpvParam5:
+        return CanIDPiper::ARM_CPV_PARAM_5;
+    case ArmMsgType::CpvParam6:
+        return CanIDPiper::ARM_CPV_PARAM_6;
     case ArmMsgType::Unknown:
         throw std::invalid_argument("Unknown ArmMsgType has no valid CAN ID");
     }
@@ -270,8 +283,57 @@ ArmMsgType canIdToMsgType(CanIDPiper id)
         return ArmMsgType::IKJointFeedback34;
     case CanIDPiper::ARM_IK_JOINT_FEEDBACK_56:
         return ArmMsgType::IKJointFeedback56;
+    case CanIDPiper::ARM_CPV_PARAM_1:
+        return ArmMsgType::CpvParam1;
+    case CanIDPiper::ARM_CPV_PARAM_2:
+        return ArmMsgType::CpvParam2;
+    case CanIDPiper::ARM_CPV_PARAM_3:
+        return ArmMsgType::CpvParam3;
+    case CanIDPiper::ARM_CPV_PARAM_4:
+        return ArmMsgType::CpvParam4;
+    case CanIDPiper::ARM_CPV_PARAM_5:
+        return ArmMsgType::CpvParam5;
+    case CanIDPiper::ARM_CPV_PARAM_6:
+        return ArmMsgType::CpvParam6;
     }
     throw std::invalid_argument("Unhandled CanIDPiper in canIdToMsgType");
+}
+
+std::array<char, 2> cpvParamCode(CpvParamType type)
+{
+    switch (type)
+    {
+    case CpvParamType::Position:
+        return {'p', 'o'};
+    case CpvParamType::Speed:
+        return {'s', 'p'};
+    case CpvParamType::Acceleration:
+        return {'a', 'c'};
+    case CpvParamType::Deceleration:
+        return {'d', 'c'};
+    case CpvParamType::ContourVelocity:
+        return {'v', 'v'};
+    case CpvParamType::PositionGain:
+        return {'p', 'p'};
+    case CpvParamType::VelocityKp:
+        return {'k', 'p'};
+    case CpvParamType::VelocityKi:
+        return {'k', 'i'};
+    }
+    throw std::invalid_argument("Unhandled CpvParamType");
+}
+
+std::optional<CpvParamType> cpvParamFromCode(char a, char b)
+{
+    for (auto t : {CpvParamType::Position, CpvParamType::Speed, CpvParamType::Acceleration,
+                   CpvParamType::Deceleration, CpvParamType::ContourVelocity, CpvParamType::PositionGain,
+                   CpvParamType::VelocityKp, CpvParamType::VelocityKi})
+    {
+        const auto code = cpvParamCode(t);
+        if (code[0] == a && code[1] == b)
+            return t;
+    }
+    return std::nullopt;
 }
 
 std::string toString(ArmMsgType type)
@@ -345,6 +407,12 @@ std::string toString(ArmMsgType type)
         CASE(IKJointFeedback12);
         CASE(IKJointFeedback34);
         CASE(IKJointFeedback56);
+        CASE(CpvParam1);
+        CASE(CpvParam2);
+        CASE(CpvParam3);
+        CASE(CpvParam4);
+        CASE(CpvParam5);
+        CASE(CpvParam6);
 #undef CASE
     }
     return "Unknown";
@@ -420,6 +488,12 @@ std::string toString(CanIDPiper id)
         CASE(ARM_IK_JOINT_FEEDBACK_12);
         CASE(ARM_IK_JOINT_FEEDBACK_34);
         CASE(ARM_IK_JOINT_FEEDBACK_56);
+        CASE(ARM_CPV_PARAM_1);
+        CASE(ARM_CPV_PARAM_2);
+        CASE(ARM_CPV_PARAM_3);
+        CASE(ARM_CPV_PARAM_4);
+        CASE(ARM_CPV_PARAM_5);
+        CASE(ARM_CPV_PARAM_6);
 #undef CASE
     }
     return "Unknown";

@@ -17,6 +17,8 @@ add_library(piper_cpp STATIC
     src/protocol/piper_parser_v3.cpp
     src/interface/piper_interface_v2.cpp
     src/interface/piper_interface_v3.cpp
+    src/arm_profile.cpp
+    src/connect.cpp
 )
 # Built as a static lib but needs to be linkable into shared libs (e.g. ROS plugins).
 set_target_properties(piper_cpp PROPERTIES POSITION_INDEPENDENT_CODE ON)

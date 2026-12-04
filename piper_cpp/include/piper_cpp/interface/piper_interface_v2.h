@@ -2,6 +2,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -518,6 +520,39 @@ public:
     ///         input is NaN or infinite.
     bool controlJointMit(uint8_t motor_num, double pos_rad, double vel, double kp, double kd, double torque);
 
+    // ---- CPV (MOVE CPV, move mode 0x05; CAN IDs 0x181-0x186) ---------------------------------
+
+    /// Last CPV frame the arm sent for one joint: a read answer (mode 'a') or a write
+    /// acknowledgement. `seq` counts replies, so a caller can tell a fresh one from an old one.
+    struct CpvReply
+    {
+        ArmMsgCpvParam msg;
+        uint64_t seq = 0;
+        double timestamp = 0.0;
+    };
+
+    /// Send one CPV parameter frame. Wire level: `value` is in the parameter's raw unit (see
+    /// `CpvParamType`) and no model-specific sign is applied.
+    ///
+    /// @param joint  Joint index 1-6.
+    /// @param mode   'w' to write, 'r' to read.
+    /// @return true on successful CAN send; false for a bad joint or mode.
+    bool sendCpvParam(uint8_t joint, char mode, CpvParamType param, int32_t value = 0);
+
+    /// Stream one CPV position target: radians to the wire's 0.001 deg, then a 'w' "po" frame.
+    /// The arm must be in `MoveMode::MoveCPV`. Does not apply model sign rules (see ArmProfile).
+    bool controlJointCpvPosition(uint8_t joint, double pos_rad);
+
+    /// Latest CPV reply for `joint` (1-6).
+    CpvReply getCpvReply(uint8_t joint) const;
+
+    /// Read a CPV parameter and wait for the answer. Blocking: for setup, not control loops.
+    std::optional<int32_t> readCpvParam(uint8_t joint, CpvParamType param, std::chrono::milliseconds timeout);
+
+    /// Write a CPV parameter and wait for the 0xAC acknowledgement. Blocking: for setup. Some
+    /// CPV parameters persist in the drive's flash; write them once, not per cycle.
+    bool writeCpvParam(uint8_t joint, CpvParamType param, int32_t value, std::chrono::milliseconds timeout);
+
     // ---- Safety / mode commands (CAN ID 0x150 -- "MotionCtrl_1") ----------------------------
 
     /// Send the 0x150 motion control 1 message: emergency-stop, trajectory control, and drag-
@@ -691,6 +726,16 @@ private:
     bool sendPiperMsg(const PiperMessage &msg);
 
     bool sendFirmwareQuery();
+
+    /// Wait until `joint`'s reply counter passes `after_seq` and `accept` likes the reply.
+    std::optional<CpvReply> waitCpvReply(
+        uint8_t joint, uint64_t after_seq, std::chrono::milliseconds timeout,
+        bool (*accept)(const ArmMsgCpvParam &, CpvParamType), CpvParamType param
+    ) const;
+
+    mutable std::mutex cpv_mutex_;
+    mutable std::condition_variable cpv_cv_;
+    std::array<CpvReply, 6> cpv_replies_{};
 
     std::string can_name_;
     std::unique_ptr<PiperParserBase> parser_;
