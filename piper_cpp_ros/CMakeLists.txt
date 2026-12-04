@@ -17,6 +17,7 @@ find_package(pluginlib REQUIRED)
 find_package(piper_cpp REQUIRED)
 
 add_library(piper_cpp_ros SHARED
+  src/control_logic.cpp
   src/piper_hardware_interface.cpp
 )
 target_compile_features(piper_cpp_ros PUBLIC cxx_std_17)
@@ -48,6 +49,10 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(command_conversion_test test/command_conversion_test.cpp)
   target_include_directories(command_conversion_test PRIVATE include)
+  ament_add_gtest(control_logic_test test/control_logic_test.cpp)
+  target_link_libraries(control_logic_test piper_cpp_ros)
+  ament_add_gtest(hardware_interface_test test/hardware_interface_test.cpp TIMEOUT 120)
+  target_link_libraries(hardware_interface_test piper_cpp_ros)
 endif()
 
 ament_export_targets(export_piper_cpp_ros HAS_LIBRARY_TARGET)

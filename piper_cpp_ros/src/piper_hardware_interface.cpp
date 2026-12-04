@@ -1,11 +1,10 @@
 #include "piper_cpp_ros/piper_hardware_interface.hpp"
 
-#include <array>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdint>
-#include <cstdlib>
-#include <optional>
+#include <limits>
+#include <sstream>
 #include <thread>
 
 #include "pluginlib/class_list_macros.hpp"
@@ -21,368 +20,364 @@ namespace piper_cpp_ros
 namespace
 {
 constexpr auto kLogger = "PiperHardware";
-// Under protocol V3 the gripper can be in angle mode, whose value this interface would misread
-// as a jaw opening.
-constexpr auto kGripperNotWidthMode =
-    "Gripper reports angle mode (or an unknown mode); this interface only drives width mode. Send "
-    "the gripper a width-mode command (e.g. piper_cpp's controlGripperWidth()) before activating.";
+constexpr const char* kKp = "kp";
+constexpr const char* kKd = "kd";
+constexpr int kMaxConsecutiveTxFailures = 10;
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+rclcpp::Logger logger() { return rclcpp::get_logger(kLogger); }
+
+double wallNow()
+{
+    using namespace std::chrono;
+    return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+bool parseBool(const std::string& v, bool def)
+{
+    if (v == "true" || v == "True" || v == "1")
+        return true;
+    if (v == "false" || v == "False" || v == "0")
+        return false;
+    return def;
+}
+
+bool parseSix(const std::string& text, std::array<double, 6>& out)
+{
+    std::istringstream in(text);
+    std::array<double, 6> v{};
+    for (auto& x : v)
+        if (!(in >> x) || !std::isfinite(x))
+            return false;
+    std::string rest;
+    if (in >> rest)
+        return false;
+    out = v;
+    return true;
+}
+
+bool isArmCommand(const std::string& n)
+{
+    return n == hardware_interface::HW_IF_POSITION || n == hardware_interface::HW_IF_VELOCITY ||
+           n == hardware_interface::HW_IF_EFFORT || n == kKp || n == kKd;
+}
 } // namespace
+
+piper_cpp::TransportFactory PiperHardware::test_transport_factory_;
+
+void PiperHardware::setTransportFactoryForTesting(piper_cpp::TransportFactory factory)
+{
+    test_transport_factory_ = std::move(factory);
+}
+
+// ---------------------------------------------------------------------------------------------
+// init: parameters and joint declarations
+// ---------------------------------------------------------------------------------------------
 
 hardware_interface::CallbackReturn
     PiperHardware::on_init(const hardware_interface::HardwareComponentInterfaceParams& params)
 {
     if (hardware_interface::SystemInterface::on_init(params) != hardware_interface::CallbackReturn::SUCCESS)
-    {
         return hardware_interface::CallbackReturn::ERROR;
-    }
 
-    auto get_param = [&](const std::string& key, const std::string& def) -> std::string
+    const auto param = [&](const std::string& key) -> std::optional<std::string>
     {
         auto it = info_.hardware_parameters.find(key);
-        return it != info_.hardware_parameters.end() ? it->second : def;
+        return it == info_.hardware_parameters.end() ? std::nullopt : std::optional<std::string>(it->second);
     };
-    auto parse_bool = [](const std::string& v, bool def) -> bool
+    const auto number = [&](const std::string& key, double& out, double lo, double hi) -> bool
     {
-        if (v == "true" || v == "True" || v == "1")
+        const auto v = param(key);
+        if (!v)
             return true;
-        if (v == "false" || v == "False" || v == "0")
+        try
+        {
+            const double d = std::stod(*v);
+            if (!(d >= lo && d <= hi))
+                throw std::out_of_range(key);
+            out = d;
+            return true;
+        }
+        catch (const std::exception&)
+        {
+            RCLCPP_ERROR(logger(), "Parameter %s='%s' must be a number in [%g, %g]", key.c_str(), v->c_str(), lo, hi);
             return false;
-        return def;
+        }
     };
 
-    can_interface_ = get_param("can_interface", "can0");
-    // The wrong protocol misreads MOVE M and MIT frames, so an unknown value is an error, not
-    // a fallback.
-    const std::string protocol = get_param("protocol_version", "2");
-    if (protocol != "2" && protocol != "3")
+    can_interface_ = param("can_interface").value_or("can0");
+    const std::string model = param("arm_model").value_or("piper");
+    const auto parsed_model = piper_cpp::parseArmModel(model);
+    if (!parsed_model)
     {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "protocol_version must be 2 or 3, got '%s'", protocol.c_str());
+        RCLCPP_ERROR(logger(), "Unknown arm_model '%s' (piper or piper_x)", model.c_str());
         return hardware_interface::CallbackReturn::ERROR;
     }
-    protocol_version_ = protocol == "3" ? 3 : 2;
-    try
-    {
-        speed_pct_ = std::stoi(get_param("speed_pct", "30"));
-    }
-    catch (const std::exception&)
-    {
-        speed_pct_ = 30;
-    }
-    if (speed_pct_ < 0)
-        speed_pct_ = 0;
-    if (speed_pct_ > 100)
-        speed_pct_ = 100;
-    go_to_zero_on_activate_ = parse_bool(get_param("go_to_zero_on_activate", "true"), true);
-    with_gripper_ = parse_bool(get_param("with_gripper", "false"), false);
-    home_gripper_on_activate_ = parse_bool(get_param("home_gripper_on_activate", "false"), false);
-    try
-    {
-        gripper_max_effort_nm_ = std::stod(get_param("gripper_max_effort", "1.0"));
-    }
-    catch (const std::exception&)
-    {
-        gripper_max_effort_nm_ = 1.0;
-    }
-    // Gripper firmware accepts 0..5000 milli-N*m (0..5 N*m).
-    {
-        long milli = std::lround(gripper_max_effort_nm_ * 1000.0);
-        if (milli < 0)
-            milli = 0;
-        if (milli > 5000)
-            milli = 5000;
-        gripper_effort_milli_nm_ = static_cast<uint16_t>(milli);
-    }
+    model_ = *parsed_model;
 
-    const std::size_t expected_joints = kArmJoints + (with_gripper_ ? 1u : 0u);
-    if (info_.joints.size() != expected_joints)
+    for (const auto& [key, target] : {std::pair{"default_kp", &default_kp_}, std::pair{"default_kd", &default_kd_}})
+    {
+        if (const auto v = param(key); v && !parseSix(*v, *target))
+        {
+            RCLCPP_ERROR(logger(), "Parameter %s='%s' must be six numbers", key, v->c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    }
+    if (!number("max_cpv_velocity", max_cpv_velocity_, 0.01, 10.0) ||
+        !number("max_position_error", max_position_error_, 0.01, 3.2) || !number("max_kp", max_kp_, 0.0, 500.0) ||
+        !number("max_kd", max_kd_, 0.0, 5.0) || !number("feedback_timeout", feedback_timeout_, 0.01, 5.0) ||
+        !number("cpv_contour_velocity", cpv_contour_velocity_, 0.1, 10.0) ||
+        !number("mode_refresh_period", mode_refresh_period_, 0.01, 10.0) ||
+        !number("gripper_max_effort", gripper_max_effort_nm_, 0.0, 5.0))
+        return hardware_interface::CallbackReturn::ERROR;
+    for (size_t j = 0; j < kArmJoints; ++j)
+    {
+        default_kp_[j] = std::clamp(default_kp_[j], 0.0, max_kp_);
+        default_kd_[j] = std::clamp(default_kd_[j], 0.0, max_kd_);
+    }
+    if (param("protocol_version"))
+        RCLCPP_WARN(logger(), "protocol_version is ignored: the protocol is chosen from the detected firmware");
+    if (const auto v = param("go_to_zero_on_activate"); v && parseBool(*v, false))
+        RCLCPP_WARN(logger(), "go_to_zero_on_activate is no longer supported: activation holds the current pose");
+
+    const bool gripper_joint = info_.joints.size() == kArmJoints + 1;
+    with_gripper_ = parseBool(param("with_gripper").value_or(gripper_joint ? "true" : "false"), gripper_joint);
+    const std::size_t expected = kArmJoints + (with_gripper_ ? 1u : 0u);
+    if (info_.joints.size() != expected)
     {
         RCLCPP_ERROR(
-            rclcpp::get_logger(kLogger), "Expected %zu joints in <ros2_control> (with_gripper=%s), got %zu",
-            expected_joints, with_gripper_ ? "true" : "false", info_.joints.size()
+            logger(), "Expected %zu joints (6 arm joints%s), got %zu", expected, with_gripper_ ? " + gripper" : "",
+            info_.joints.size()
         );
         return hardware_interface::CallbackReturn::ERROR;
     }
 
-    hw_states_position_.assign(kArmJoints, 0.0);
-    hw_states_velocity_.assign(kArmJoints, 0.0);
-    hw_states_effort_.assign(kArmJoints, 0.0);
-    hw_commands_position_.assign(kArmJoints, 0.0);
-
     for (std::size_t i = 0; i < kArmJoints; ++i)
     {
         const auto& joint = info_.joints[i];
-        if (joint.command_interfaces.size() != 1 ||
-            joint.command_interfaces[0].name != hardware_interface::HW_IF_POSITION)
+        for (const auto& c : joint.command_interfaces)
         {
-            RCLCPP_ERROR(
-                rclcpp::get_logger(kLogger),
-                "Arm joint '%s' must declare exactly one command interface, of type 'position'.", joint.name.c_str()
-            );
-            return hardware_interface::CallbackReturn::ERROR;
-        }
-        bool has_pos_state = false;
-        for (const auto& iface : joint.state_interfaces)
-        {
-            if (iface.name == hardware_interface::HW_IF_POSITION)
-                has_pos_state = true;
-            else if (iface.name == hardware_interface::HW_IF_VELOCITY || iface.name == hardware_interface::HW_IF_EFFORT)
-                continue;
-            else
+            if (!isArmCommand(c.name))
             {
                 RCLCPP_ERROR(
-                    rclcpp::get_logger(kLogger),
-                    "Arm joint '%s' declares unsupported state interface '%s'. Supported: position, velocity, effort.",
-                    joint.name.c_str(), iface.name.c_str()
+                    logger(), "Joint '%s': unsupported command interface '%s' (position, velocity, effort, kp, kd)",
+                    joint.name.c_str(), c.name.c_str()
                 );
                 return hardware_interface::CallbackReturn::ERROR;
             }
         }
-        if (!has_pos_state)
+        for (const auto& s : joint.state_interfaces)
         {
-            RCLCPP_ERROR(
-                rclcpp::get_logger(kLogger), "Arm joint '%s' must declare a 'position' state interface.",
-                joint.name.c_str()
-            );
-            return hardware_interface::CallbackReturn::ERROR;
+            if (s.name != hardware_interface::HW_IF_POSITION && s.name != hardware_interface::HW_IF_VELOCITY &&
+                s.name != hardware_interface::HW_IF_EFFORT)
+            {
+                RCLCPP_ERROR(logger(), "Joint '%s': unsupported state interface '%s'", joint.name.c_str(), s.name.c_str());
+                return hardware_interface::CallbackReturn::ERROR;
+            }
         }
     }
-
     if (with_gripper_)
     {
         const auto& gj = info_.joints[kArmJoints];
         if (gj.command_interfaces.size() != 1 || gj.command_interfaces[0].name != hardware_interface::HW_IF_POSITION)
         {
-            RCLCPP_ERROR(
-                rclcpp::get_logger(kLogger),
-                "Gripper joint '%s' must declare exactly one command interface, of type 'position'.", gj.name.c_str()
-            );
-            return hardware_interface::CallbackReturn::ERROR;
-        }
-        bool has_pos_state = false;
-        for (const auto& iface : gj.state_interfaces)
-        {
-            if (iface.name == hardware_interface::HW_IF_POSITION)
-                has_pos_state = true;
-            else if (iface.name == hardware_interface::HW_IF_EFFORT)
-                continue;
-            else
-            {
-                RCLCPP_ERROR(
-                    rclcpp::get_logger(kLogger),
-                    "Gripper joint '%s' declares unsupported state interface '%s'. Supported: position, effort.",
-                    gj.name.c_str(), iface.name.c_str()
-                );
-                return hardware_interface::CallbackReturn::ERROR;
-            }
-        }
-        if (!has_pos_state)
-        {
-            RCLCPP_ERROR(
-                rclcpp::get_logger(kLogger), "Gripper joint '%s' must declare a 'position' state interface.",
-                gj.name.c_str()
-            );
+            RCLCPP_ERROR(logger(), "Gripper joint '%s' needs exactly one command interface, position", gj.name.c_str());
             return hardware_interface::CallbackReturn::ERROR;
         }
     }
+
+    cmd_pos_.fill(kNaN);
+    cmd_vel_.fill(kNaN);
+    cmd_eff_.fill(kNaN);
+    cmd_kp_.fill(kNaN);
+    cmd_kd_.fill(kNaN);
+    gripper_cmd_pos_ = kNaN;
 
     RCLCPP_INFO(
-        rclcpp::get_logger(kLogger),
-        "Configured for can_interface='%s', protocol_version=%d, speed_pct=%d, go_to_zero_on_activate=%s, "
-        "with_gripper=%s",
-        can_interface_.c_str(), protocol_version_, speed_pct_, go_to_zero_on_activate_ ? "true" : "false",
-        with_gripper_ ? "true" : "false"
+        logger(), "%s on %s, gripper=%s, max_cpv_velocity=%.2f rad/s, max_position_error=%.2f rad",
+        piper_cpp::toString(model_).c_str(), can_interface_.c_str(), with_gripper_ ? "yes" : "no", max_cpv_velocity_,
+        max_position_error_
     );
-    if (with_gripper_)
-    {
-        RCLCPP_INFO(
-            rclcpp::get_logger(kLogger), "Gripper: joint='%s', max_effort=%.3f N*m, home_on_activate=%s",
-            info_.joints[kArmJoints].name.c_str(), gripper_max_effort_nm_, home_gripper_on_activate_ ? "true" : "false"
-        );
-    }
-
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
+// ---------------------------------------------------------------------------------------------
+// configure / activate / deactivate / error / cleanup
+// ---------------------------------------------------------------------------------------------
+
 hardware_interface::CallbackReturn PiperHardware::on_configure(const rclcpp_lifecycle::State&)
 {
-    if (protocol_version_ == 3)
-        piper_ = std::make_unique<piper_cpp::PiperInterfaceV3>(can_interface_);
-    else
-        piper_ = std::make_unique<piper_cpp::PiperInterfaceV2>(can_interface_);
-    if (!piper_->connectPort(/*can_init=*/true, /*piper_init=*/true, /*start_threads=*/true))
+    try
     {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Failed to open CAN port '%s'", can_interface_.c_str());
+        auto conn = test_transport_factory_ ? piper_cpp::connectPiper(test_transport_factory_, model_)
+                                            : piper_cpp::connectPiper(can_interface_, model_);
+        piper_ = std::move(conn.arm);
+        profile_ = conn.profile;
+        firmware_ = conn.firmware;
+    }
+    catch (const std::exception& e)
+    {
+        RCLCPP_ERROR(logger(), "Cannot open the arm on '%s': %s", can_interface_.c_str(), e.what());
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+    if (!piper_->connectPort(/*can_init=*/false, /*piper_init=*/true, /*start_threads=*/true))
+    {
+        RCLCPP_ERROR(logger(), "Failed to open CAN port '%s'", can_interface_.c_str());
         piper_.reset();
         return hardware_interface::CallbackReturn::ERROR;
     }
-    RCLCPP_INFO(rclcpp::get_logger(kLogger), "CAN port '%s' opened.", can_interface_.c_str());
+    RCLCPP_INFO(
+        logger(), "Connected: firmware %s, profile %s, protocol V%d", firmware_.toString().c_str(),
+        piper_cpp::toString(profile_.firmware).c_str(), profile_.protocolVersion()
+    );
+
+    // A CPV velocity budget of 0 makes a joint accept every target and never move.
+    using namespace std::chrono_literals;
+    const auto budget = static_cast<int32_t>(std::lround(cpv_contour_velocity_ * 1000.0));
+    for (uint8_t j = 1; j <= kArmJoints; ++j)
+    {
+        const auto vv = piper_->readCpvParam(j, piper_cpp::CpvParamType::ContourVelocity, 300ms);
+        if (!vv)
+        {
+            RCLCPP_WARN(logger(), "Joint %u: no answer reading the CPV velocity budget", j);
+            continue;
+        }
+        if (*vv == 0 && !piper_->writeCpvParam(j, piper_cpp::CpvParamType::ContourVelocity, budget, 300ms))
+        {
+            RCLCPP_ERROR(logger(), "Joint %u: CPV velocity budget is 0 and could not be set", j);
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    }
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
 hardware_interface::CallbackReturn PiperHardware::on_activate(const rclcpp_lifecycle::State&)
 {
     using namespace std::chrono_literals;
-    using namespace std::chrono;
-
+    using clock = std::chrono::steady_clock;
     if (!piper_)
     {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "on_activate() called before on_configure().");
+        RCLCPP_ERROR(logger(), "on_activate() before on_configure()");
         return hardware_interface::CallbackReturn::ERROR;
     }
 
-    RCLCPP_INFO(rclcpp::get_logger(kLogger), "Enabling joint motors...");
-    if (!piper_->enableRobot())
+    const auto status = piper_->getArmStatus();
+    if (status.is_valid)
     {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Failed to send the enable command.");
-        return hardware_interface::CallbackReturn::ERROR;
-    }
-    auto t0 = steady_clock::now();
-    while (!piper_->isEnabled())
-    {
-        if (steady_clock::now() - t0 > 5s)
+        if (const char* fault = armStatusFault(status.value))
         {
-            RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Timed out waiting for robot to enable.");
+            RCLCPP_ERROR(logger(), "Refusing to activate: %s. Clear it on the arm first.", fault);
             return hardware_interface::CallbackReturn::ERROR;
         }
-        std::this_thread::sleep_for(50ms);
     }
 
-    if (!piper_->sendMotionCtrl2(
-            piper_cpp::CtrlMode::CanCmd, piper_cpp::MoveMode::MoveJ, static_cast<uint8_t>(speed_pct_),
-            piper_cpp::MitMode::PositionVelocity
-        ))
-    {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Failed to send the motion mode command.");
-        return hardware_interface::CallbackReturn::ERROR;
-    }
-    RCLCPP_INFO(rclcpp::get_logger(kLogger), "Motion mode: CanCmd / MoveJ / %d%% / PositionVelocity.", speed_pct_);
-
-    if (go_to_zero_on_activate_)
-    {
-        RCLCPP_INFO(
-            rclcpp::get_logger(kLogger), "Driving joints to zero before handing over to the controller manager..."
-        );
-        const auto zero_dt = 20ms;
-        const auto zero_duration = 3s;
-        const auto zero_t0 = steady_clock::now();
-        while (steady_clock::now() - zero_t0 < zero_duration)
-        {
-            if (!piper_->controlJoints(0, 0, 0, 0, 0, 0))
-            {
-                RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Failed to send joint targets while driving to zero.");
-                return hardware_interface::CallbackReturn::ERROR;
-            }
-            std::this_thread::sleep_for(zero_dt);
-        }
-    }
-
-    // Sample current pose into both state and command buffers so the first write() doesn't
-    // jolt the joints away from their current position (mostly defensive). Fresh feedback is
-    // required: a cached pose from before an outage is not where the arm is now.
+    // Fresh feedback first: commands are seeded from it.
+    auto deadline = clock::now() + 2s;
     auto js = piper_->getArmJointStates();
-    auto wait_t0 = steady_clock::now();
     while (!js.is_healthy)
     {
-        if (steady_clock::now() - wait_t0 > 2s)
+        if (clock::now() > deadline)
         {
-            RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Timed out waiting for fresh joint feedback.");
+            RCLCPP_ERROR(logger(), "No joint feedback within 2 s");
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        std::this_thread::sleep_for(10ms);
+        js = piper_->getArmJointStates();
+    }
+    const auto& v = js.value;
+    state_pos_ = {mdToRad(v.joint_1), mdToRad(v.joint_2), mdToRad(v.joint_3),
+                  mdToRad(v.joint_4), mdToRad(v.joint_5), mdToRad(v.joint_6)};
+    sent_pos_ = state_pos_;
+    cmd_pos_ = state_pos_;
+    cmd_vel_.fill(kNaN);
+    cmd_eff_.fill(kNaN);
+    cmd_kp_.fill(kNaN);
+    cmd_kd_.fill(kNaN);
+
+    // Stream the current pose in CPV before the drives are energised, so enabling cannot move
+    // the arm towards a stale target. The claimed mode (if any) takes over on the first write.
+    mode_ = DriveMode::Hold;
+    if (!sendModeFrame())
+    {
+        RCLCPP_ERROR(logger(), "Failed to send the mode frame");
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+    for (size_t j = 0; j < kArmJoints; ++j)
+        piper_->controlJointCpvPosition(static_cast<uint8_t>(j + 1), profile_.cpvPositionWire(j, sent_pos_[j]));
+
+    // Enable the six joints one by one: the all-motors broadcast also enables the gripper,
+    // which then jumps to its last target.
+    for (uint8_t j = 1; j <= kArmJoints; ++j)
+    {
+        if (!piper_->enableMotor(static_cast<piper_cpp::MotorIndex>(j)))
+        {
+            RCLCPP_ERROR(logger(), "Failed to send enable for joint %u", j);
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    }
+    deadline = clock::now() + 5s;
+    while (!piper_->isEnabled())
+    {
+        if (clock::now() > deadline)
+        {
+            RCLCPP_ERROR(logger(), "Joint drives did not report enabled within 5 s");
             return hardware_interface::CallbackReturn::ERROR;
         }
         std::this_thread::sleep_for(20ms);
-        js = piper_->getArmJointStates();
     }
-    hw_states_position_[0] = mdToRad(js.value.joint_1);
-    hw_states_position_[1] = mdToRad(js.value.joint_2);
-    hw_states_position_[2] = mdToRad(js.value.joint_3);
-    hw_states_position_[3] = mdToRad(js.value.joint_4);
-    hw_states_position_[4] = mdToRad(js.value.joint_5);
-    hw_states_position_[5] = mdToRad(js.value.joint_6);
-    hw_commands_position_ = hw_states_position_;
 
     if (with_gripper_)
     {
         auto gs = piper_->getGripperStates();
-        auto g_t0 = steady_clock::now();
+        deadline = clock::now() + 2s;
         while (!gs.is_healthy)
         {
-            if (steady_clock::now() - g_t0 > 2s)
+            if (clock::now() > deadline)
             {
-                RCLCPP_ERROR(
-                    rclcpp::get_logger(kLogger),
-                    "with_gripper:=true but no gripper feedback received within 2 s. "
-                    "Verify the gripper is physically connected, powered on, and on the same CAN "
-                    "bus as the arm. To run the arm without a gripper, relaunch with "
-                    "with_gripper:=false."
-                );
+                RCLCPP_ERROR(logger(), "No gripper feedback within 2 s; set with_gripper:=false if none is fitted");
                 return hardware_interface::CallbackReturn::ERROR;
             }
-            std::this_thread::sleep_for(20ms);
+            std::this_thread::sleep_for(10ms);
             gs = piper_->getGripperStates();
         }
-
-        // Optionally set the current gripper position as zero. This re-calibrates the gripper
-        // at whatever pose the jaws happen to be in right now -- only enable if you always
-        // activate from a known reference (typically fully closed).
-        if (home_gripper_on_activate_)
-        {
-            RCLCPP_INFO(
-                rclcpp::get_logger(kLogger),
-                "home_gripper_on_activate=true -- latching current jaw position as gripper zero."
-            );
-            if (!piper_->setGripperZero())
-            {
-                RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Failed to send the gripper zero command.");
-                return hardware_interface::CallbackReturn::ERROR;
-            }
-            std::this_thread::sleep_for(50ms);
-            gs = piper_->getGripperStates(); // refresh post-zero
-        }
-
         if (gs.value.mode != piper_cpp::GripperMode::Width)
         {
-            RCLCPP_ERROR(rclcpp::get_logger(kLogger), "%s", kGripperNotWidthMode);
+            RCLCPP_ERROR(logger(), "Gripper is not in width mode; send it a width command first");
             return hardware_interface::CallbackReturn::ERROR;
         }
-        hw_state_gripper_position_ = static_cast<double>(gs.value.grippers_angle) * kUmToM;
-        hw_state_gripper_effort_ = static_cast<double>(gs.value.grippers_effort) * kMilliToUnit;
-        hw_command_gripper_position_ = hw_state_gripper_position_;
+        gripper_state_pos_ = gs.value.grippers_angle * kUmToM;
+        gripper_cmd_pos_ = gripper_state_pos_;
+        gripper_sent_pos_ = -1.0; // force a send, which also enables the gripper at its current width
         if (!gs.value.foc_status.homing_status)
-        {
-            RCLCPP_WARN(
-                rclcpp::get_logger(kLogger),
-                "Gripper has not been homed (homing_status=false). Position commands will be ignored "
-                "by the firmware until setGripperZero() is sent. Set home_gripper_on_activate:=true "
-                "to home automatically (only if jaws start from a known reference)."
-            );
-        }
+            RCLCPP_WARN(logger(), "Gripper not homed: the firmware ignores its targets until it is zeroed");
     }
 
+    mode_ = driveModeFor(claims_).value_or(DriveMode::Hold);
+    mode_dirty_ = true;
+    first_cpv_frame_ = true;
+    consecutive_tx_failures_ = 0;
     active_.store(true, std::memory_order_release);
-    RCLCPP_INFO(rclcpp::get_logger(kLogger), "Activated. Ready to stream joint targets.");
+    RCLCPP_INFO(logger(), "Active, mode %s, holding the current pose", toString(mode_));
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
 hardware_interface::CallbackReturn PiperHardware::on_deactivate(const rclcpp_lifecycle::State&)
 {
-    // Stop streaming targets. The arm firmware holds the last commanded pose against gravity;
-    // do NOT disable the joint motors here -- that would drop the arm.
+    // The drives keep their last target; disabling them would drop the arm.
     active_.store(false, std::memory_order_release);
-    RCLCPP_INFO(rclcpp::get_logger(kLogger), "Deactivated. Joints left enabled and holding last commanded pose.");
+    RCLCPP_INFO(logger(), "Inactive: no more commands, drives left enabled on their last target");
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
 hardware_interface::CallbackReturn PiperHardware::on_error(const rclcpp_lifecycle::State&)
 {
-    // Reached after read() or write() returned ERROR. Stop streaming and release the CAN port
-    // so a later configure starts a fresh session; the joint motors are left as they are, so
-    // the arm keeps holding its last target.
     active_.store(false, std::memory_order_release);
     if (piper_)
     {
         piper_->disconnectPort(std::chrono::milliseconds{200});
         piper_.reset();
     }
-    RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Entered error state; CAN port closed, motors left enabled.");
+    RCLCPP_ERROR(logger(), "Error: commanding stopped and CAN port closed; drives left on their last target");
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -392,164 +387,327 @@ hardware_interface::CallbackReturn PiperHardware::on_cleanup(const rclcpp_lifecy
     {
         piper_->disconnectPort(std::chrono::milliseconds{200});
         piper_.reset();
-        RCLCPP_INFO(rclcpp::get_logger(kLogger), "CAN port closed.");
     }
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
+// ---------------------------------------------------------------------------------------------
+// interfaces
+// ---------------------------------------------------------------------------------------------
+
 std::vector<hardware_interface::StateInterface> PiperHardware::export_state_interfaces()
 {
-    std::vector<hardware_interface::StateInterface> ifaces;
-    ifaces.reserve(kArmJoints * 3 + (with_gripper_ ? 2u : 0u));
+    std::vector<hardware_interface::StateInterface> out;
     for (std::size_t i = 0; i < kArmJoints; ++i)
     {
-        for (const auto& iface : info_.joints[i].state_interfaces)
+        for (const auto& s : info_.joints[i].state_interfaces)
         {
-            if (iface.name == hardware_interface::HW_IF_POSITION)
-                ifaces.emplace_back(info_.joints[i].name, iface.name, &hw_states_position_[i]);
-            else if (iface.name == hardware_interface::HW_IF_VELOCITY)
-                ifaces.emplace_back(info_.joints[i].name, iface.name, &hw_states_velocity_[i]);
-            else if (iface.name == hardware_interface::HW_IF_EFFORT)
-                ifaces.emplace_back(info_.joints[i].name, iface.name, &hw_states_effort_[i]);
+            double* p = s.name == hardware_interface::HW_IF_POSITION   ? &state_pos_[i]
+                        : s.name == hardware_interface::HW_IF_VELOCITY ? &state_vel_[i]
+                                                                       : &state_eff_[i];
+            out.emplace_back(info_.joints[i].name, s.name, p);
         }
     }
     if (with_gripper_)
     {
         const auto& gj = info_.joints[kArmJoints];
-        for (const auto& iface : gj.state_interfaces)
+        for (const auto& s : gj.state_interfaces)
         {
-            if (iface.name == hardware_interface::HW_IF_POSITION)
-                ifaces.emplace_back(gj.name, iface.name, &hw_state_gripper_position_);
-            else if (iface.name == hardware_interface::HW_IF_EFFORT)
-                ifaces.emplace_back(gj.name, iface.name, &hw_state_gripper_effort_);
+            if (s.name == hardware_interface::HW_IF_POSITION)
+                out.emplace_back(gj.name, s.name, &gripper_state_pos_);
+            else if (s.name == hardware_interface::HW_IF_EFFORT)
+                out.emplace_back(gj.name, s.name, &gripper_state_eff_);
         }
     }
-    return ifaces;
+    for (const auto& gpio : info_.gpios)
+    {
+        for (const auto& s : gpio.state_interfaces)
+        {
+            double* p = s.name == "arm_status"   ? &gpio_arm_status_
+                        : s.name == "ctrl_mode"  ? &gpio_ctrl_mode_
+                        : s.name == "mode_feed"  ? &gpio_mode_feed_
+                        : s.name == "err_code"   ? &gpio_err_code_
+                        : s.name == "fault"      ? &gpio_fault_
+                        : s.name == "drive_mode" ? &gpio_drive_mode_
+                        : s.name == "tx_dropped" ? &gpio_tx_dropped_
+                                                 : nullptr;
+            if (p)
+                out.emplace_back(gpio.name, s.name, p);
+            else
+                RCLCPP_WARN(logger(), "Ignoring unknown gpio state interface %s/%s", gpio.name.c_str(), s.name.c_str());
+        }
+    }
+    return out;
 }
 
 std::vector<hardware_interface::CommandInterface> PiperHardware::export_command_interfaces()
 {
-    std::vector<hardware_interface::CommandInterface> ifaces;
-    ifaces.reserve(kArmJoints + (with_gripper_ ? 1u : 0u));
+    std::vector<hardware_interface::CommandInterface> out;
     for (std::size_t i = 0; i < kArmJoints; ++i)
     {
-        ifaces.emplace_back(info_.joints[i].name, hardware_interface::HW_IF_POSITION, &hw_commands_position_[i]);
+        for (const auto& c : info_.joints[i].command_interfaces)
+        {
+            double* p = c.name == hardware_interface::HW_IF_POSITION   ? &cmd_pos_[i]
+                        : c.name == hardware_interface::HW_IF_VELOCITY ? &cmd_vel_[i]
+                        : c.name == hardware_interface::HW_IF_EFFORT   ? &cmd_eff_[i]
+                        : c.name == kKp                                ? &cmd_kp_[i]
+                                                                       : &cmd_kd_[i];
+            out.emplace_back(info_.joints[i].name, c.name, p);
+        }
     }
     if (with_gripper_)
-    {
-        const auto& gj = info_.joints[kArmJoints];
-        ifaces.emplace_back(gj.name, hardware_interface::HW_IF_POSITION, &hw_command_gripper_position_);
-    }
-    return ifaces;
+        out.emplace_back(info_.joints[kArmJoints].name, hardware_interface::HW_IF_POSITION, &gripper_cmd_pos_);
+    return out;
 }
+
+int PiperHardware::jointIndex(const std::string& full_name, std::string& iface) const
+{
+    const auto slash = full_name.rfind('/');
+    if (slash == std::string::npos)
+        return -1;
+    const std::string joint = full_name.substr(0, slash);
+    for (std::size_t i = 0; i < kArmJoints; ++i)
+    {
+        if (info_.joints[i].name == joint)
+        {
+            iface = full_name.substr(slash + 1);
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// mode switching
+// ---------------------------------------------------------------------------------------------
+
+hardware_interface::return_type PiperHardware::prepare_command_mode_switch(
+    const std::vector<std::string>& start_interfaces, const std::vector<std::string>& stop_interfaces
+)
+{
+    auto claims = claims_;
+    const auto apply = [&](const std::vector<std::string>& names, bool on)
+    {
+        for (const auto& name : names)
+        {
+            std::string iface;
+            const int j = jointIndex(name, iface);
+            if (j < 0)
+                continue; // the gripper or another component
+            auto& c = claims[static_cast<size_t>(j)];
+            if (iface == hardware_interface::HW_IF_POSITION)
+                c.position = on;
+            else if (iface == hardware_interface::HW_IF_VELOCITY)
+                c.velocity = on;
+            else if (iface == hardware_interface::HW_IF_EFFORT)
+                c.effort = on;
+            else if (iface == kKp)
+                c.kp = on;
+            else if (iface == kKd)
+                c.kd = on;
+        }
+    };
+    apply(stop_interfaces, false);
+    apply(start_interfaces, true);
+    const auto mode = driveModeFor(claims);
+    if (!mode)
+    {
+        RCLCPP_ERROR(
+            logger(),
+            "Unsupported command interface combination: claim the same interfaces on all six joints, as "
+            "position, position+velocity/effort(/kp/kd), or effort"
+        );
+        return hardware_interface::return_type::ERROR;
+    }
+    pending_claims_ = claims;
+    pending_mode_ = *mode;
+    return hardware_interface::return_type::OK;
+}
+
+hardware_interface::return_type
+    PiperHardware::perform_command_mode_switch(const std::vector<std::string>&, const std::vector<std::string>&)
+{
+    claims_ = pending_claims_;
+    // Seed every command from the measured pose so the new controller starts from where the arm
+    // is; NaN means "not commanded" for the rest.
+    cmd_pos_ = state_pos_;
+    cmd_vel_.fill(kNaN);
+    cmd_eff_.fill(kNaN);
+    cmd_kp_.fill(kNaN);
+    cmd_kd_.fill(kNaN);
+    sent_pos_ = state_pos_;
+    if (pending_mode_ != mode_)
+    {
+        mode_ = pending_mode_;
+        mode_dirty_ = true;
+        first_cpv_frame_ = true;
+    }
+    return hardware_interface::return_type::OK;
+}
+
+bool PiperHardware::sendModeFrame()
+{
+    since_mode_frame_ = 0.0;
+    mode_dirty_ = false;
+    if (mode_ == DriveMode::Mit)
+        return piper_->sendMotionCtrl2(
+            piper_cpp::CtrlMode::CanCmd, piper_cpp::MoveMode::MoveM, 0, piper_cpp::MitMode::MIT
+        );
+    return piper_->sendMotionCtrl2(
+        piper_cpp::CtrlMode::CanCmd, piper_cpp::MoveMode::MoveCPV, 0, piper_cpp::MitMode::PositionVelocity
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// read / write
+// ---------------------------------------------------------------------------------------------
 
 hardware_interface::return_type PiperHardware::read(const rclcpp::Time&, const rclcpp::Duration&)
 {
     if (!piper_)
         return hardware_interface::return_type::ERROR;
-    // While active, the controllers act on these states, so stale feedback must stop them
-    // rather than be reported as current. Before activation the arm may simply not be up yet.
     const bool active = active_.load(std::memory_order_acquire);
-    auto js = piper_->getArmJointStates();
-    if (active && !js.is_healthy)
+
+    const auto js = piper_->getArmJointStates();
+    if (active && (!js.is_healthy || wallNow() - js.timestamp > feedback_timeout_))
     {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Joint feedback has gone stale.");
+        RCLCPP_ERROR(logger(), "Joint feedback is stale (older than %.3f s)", feedback_timeout_);
         return hardware_interface::return_type::ERROR;
     }
     if (js.is_valid)
     {
-        hw_states_position_[0] = mdToRad(js.value.joint_1);
-        hw_states_position_[1] = mdToRad(js.value.joint_2);
-        hw_states_position_[2] = mdToRad(js.value.joint_3);
-        hw_states_position_[3] = mdToRad(js.value.joint_4);
-        hw_states_position_[4] = mdToRad(js.value.joint_5);
-        hw_states_position_[5] = mdToRad(js.value.joint_6);
+        const auto& v = js.value;
+        state_pos_ = {mdToRad(v.joint_1), mdToRad(v.joint_2), mdToRad(v.joint_3),
+                      mdToRad(v.joint_4), mdToRad(v.joint_5), mdToRad(v.joint_6)};
     }
-    auto hs = piper_->getArmHighSpeedFeedbacks();
+    const auto hs = piper_->getArmHighSpeedFeedbacks();
     if (hs.is_valid)
     {
-        for (std::size_t i = 0; i < kArmJoints; ++i)
+        for (std::size_t j = 0; j < kArmJoints; ++j)
         {
-            const auto& fb = hs.value.high_spd_feedbacks[i];
-            hw_states_velocity_[i] = static_cast<double>(fb.motor_speed) * kMilliToUnit;
-            hw_states_effort_[i] = static_cast<double>(fb.effort) * kMilliToUnit;
+            const auto& fb = hs.value.high_spd_feedbacks[j];
+            state_vel_[j] = fb.motor_speed * kMilliToUnit;
+            state_eff_[j] = profile_.effortFromCurrentMilliamp(j, fb.current);
         }
     }
+
+    const char* fault = nullptr;
+    const auto status = piper_->getArmStatus();
+    if (status.is_valid)
+    {
+        gpio_arm_status_ = static_cast<double>(status.value.arm_status);
+        gpio_ctrl_mode_ = static_cast<double>(status.value.ctrl_mode);
+        gpio_mode_feed_ = static_cast<double>(status.value.mode_feed);
+        gpio_err_code_ = status.value.err_code;
+        fault = armStatusFault(status.value);
+    }
+    const auto low = piper_->getArmLowSpeedFeedbacks();
+    if (low.is_valid && !fault)
+    {
+        for (const auto& drive : low.value.low_spd_feedbacks)
+            if ((fault = driveFault(drive, active)))
+                break;
+    }
+    gpio_fault_ = fault ? 1.0 : 0.0;
+    gpio_drive_mode_ = static_cast<double>(mode_);
+    gpio_tx_dropped_ = static_cast<double>(piper_->txDropped());
+    if (active && fault)
+    {
+        RCLCPP_ERROR(logger(), "Stopping: %s", fault);
+        return hardware_interface::return_type::ERROR;
+    }
+
     if (with_gripper_)
     {
-        auto gs = piper_->getGripperStates();
+        const auto gs = piper_->getGripperStates();
         if (active && !gs.is_healthy)
         {
-            RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Gripper feedback has gone stale.");
+            RCLCPP_ERROR(logger(), "Gripper feedback is stale");
             return hardware_interface::return_type::ERROR;
         }
-        // Like staleness, a non-width mode is only an error while active; inactive, the gripper
-        // state is just left as it was rather than reporting an angle as a jaw opening.
-        const bool width_mode = gs.value.mode == piper_cpp::GripperMode::Width;
-        if (active && gs.is_valid && !width_mode)
+        if (gs.is_valid && gs.value.mode == piper_cpp::GripperMode::Width)
         {
-            RCLCPP_ERROR(rclcpp::get_logger(kLogger), "%s", kGripperNotWidthMode);
-            return hardware_interface::return_type::ERROR;
-        }
-        if (gs.is_valid && width_mode)
-        {
-            hw_state_gripper_position_ = static_cast<double>(gs.value.grippers_angle) * kUmToM;
-            hw_state_gripper_effort_ = static_cast<double>(gs.value.grippers_effort) * kMilliToUnit;
+            gripper_state_pos_ = gs.value.grippers_angle * kUmToM;
+            gripper_state_eff_ = gs.value.grippers_effort * kMilliToUnit;
         }
     }
     return hardware_interface::return_type::OK;
 }
 
-hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const rclcpp::Duration&)
+hardware_interface::return_type PiperHardware::failWrite(const char* what)
+{
+    if (++consecutive_tx_failures_ < kMaxConsecutiveTxFailures)
+        return hardware_interface::return_type::OK; // a dropped frame now and then is tolerable
+    RCLCPP_ERROR(logger(), "%d consecutive send failures (%s)", consecutive_tx_failures_, what);
+    return hardware_interface::return_type::ERROR;
+}
+
+hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const rclcpp::Duration& period)
 {
     if (!piper_)
         return hardware_interface::return_type::ERROR;
     if (!active_.load(std::memory_order_acquire))
         return hardware_interface::return_type::OK;
 
-    // Validate the whole command set before sending any of it, so a bad value cannot leave the
-    // arm with a partial target.
-    std::array<int32_t, kArmJoints> targets_md{};
-    for (std::size_t i = 0; i < kArmJoints; ++i)
+    const double dt = std::clamp(period.seconds(), 1e-4, 0.1);
+    since_mode_frame_ += dt;
+    if ((mode_dirty_ || since_mode_frame_ >= mode_refresh_period_) && !sendModeFrame())
+        return failWrite("mode frame");
+
+    bool ok = true;
+    if (mode_ == DriveMode::Mit)
     {
-        const auto md = jointCommandToMillideg(hw_commands_position_[i]);
-        if (!md)
+        const auto& c = claims_[0];
+        for (std::size_t j = 0; j < kArmJoints; ++j)
         {
-            RCLCPP_ERROR(
-                rclcpp::get_logger(kLogger), "Joint '%s' command %g rad is not a usable position; sending nothing.",
-                info_.joints[i].name.c_str(), hw_commands_position_[i]
-            );
-            return hardware_interface::return_type::ERROR;
+            const double q = state_pos_[j];
+            const double kp_default = c.position ? default_kp_[j] : 0.0;
+            const double kd_default = c.position ? default_kd_[j] : 0.0;
+            const double kp = c.kp ? std::clamp(orFallback(cmd_kp_[j], kp_default), 0.0, max_kp_) : kp_default;
+            const double kd = c.kd ? std::clamp(orFallback(cmd_kd_[j], kd_default), 0.0, max_kd_) : kd_default;
+            const double p = c.position ? clampAround(profile_.clampPosition(j, orFallback(cmd_pos_[j], q)), q,
+                                                      max_position_error_)
+                                        : q;
+            const double vel = c.velocity ? orFallback(cmd_vel_[j], 0.0) : 0.0;
+            const double tau = c.effort ? orFallback(cmd_eff_[j], 0.0) : 0.0;
+            const auto w = profile_.mitWire(j, p, vel, kp, kd, tau);
+            ok &= piper_->controlJointMit(static_cast<uint8_t>(j + 1), w.pos_rad, w.vel, w.kp, w.kd, w.torque);
         }
-        targets_md[i] = *md;
     }
-    std::optional<int32_t> gripper_um;
-    if (with_gripper_)
+    else
     {
-        gripper_um = gripperCommandToMicrometres(hw_command_gripper_position_);
-        if (!gripper_um)
+        const double max_step = max_cpv_velocity_ * dt;
+        const int repeats = first_cpv_frame_ ? 2 : 1; // the firmware drops the first target after a mode change
+        first_cpv_frame_ = false;
+        for (std::size_t j = 0; j < kArmJoints; ++j)
         {
-            RCLCPP_ERROR(
-                rclcpp::get_logger(kLogger), "Gripper command %g m is not a usable stroke; sending nothing.",
-                hw_command_gripper_position_
-            );
-            return hardware_interface::return_type::ERROR;
+            const double desired = mode_ == DriveMode::Cpv ? orFallback(cmd_pos_[j], sent_pos_[j]) : sent_pos_[j];
+            sent_pos_[j] = stepTowards(sent_pos_[j], profile_.clampPosition(j, desired), max_step);
+            const double wire = profile_.cpvPositionWire(j, sent_pos_[j]);
+            for (int r = 0; r < repeats; ++r)
+                ok &= piper_->controlJointCpvPosition(static_cast<uint8_t>(j + 1), wire);
         }
     }
 
-    if (!piper_->controlJoints(
-            targets_md[0], targets_md[1], targets_md[2], targets_md[3], targets_md[4], targets_md[5]
-        ))
+    if (with_gripper_)
     {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Failed to send joint targets.");
-        return hardware_interface::return_type::ERROR;
+        gripper_since_send_ += dt;
+        const auto& range = profile_.gripper_range_m;
+        const double g = std::clamp(orFallback(gripper_cmd_pos_, gripper_state_pos_), range[0], range[1]);
+        if (std::fabs(g - gripper_sent_pos_) > 1e-4 || gripper_since_send_ > 0.1)
+        {
+            const auto effort = static_cast<uint16_t>(std::lround(gripper_max_effort_nm_ * 1000.0));
+            ok &= piper_->controlGripper(
+                static_cast<int32_t>(std::lround(g * kMToUm)), effort, piper_cpp::GripperStatusCode::Enable
+            );
+            gripper_sent_pos_ = g;
+            gripper_since_send_ = 0.0;
+        }
     }
-    if (with_gripper_ &&
-        !piper_->controlGripper(*gripper_um, gripper_effort_milli_nm_, piper_cpp::GripperStatusCode::Enable))
-    {
-        RCLCPP_ERROR(rclcpp::get_logger(kLogger), "Failed to send the gripper target.");
-        return hardware_interface::return_type::ERROR;
-    }
+
+    if (!ok)
+        return failWrite("command frames");
+    consecutive_tx_failures_ = 0;
     return hardware_interface::return_type::OK;
 }
 
