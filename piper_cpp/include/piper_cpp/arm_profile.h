@@ -105,6 +105,26 @@ struct ArmProfile
 
     /// Wire range (+-) of the MIT torque field: 8 for protocol V2, 16 for V3.
     double mitTorqueWireRange() const { return protocolVersion() >= 3 ? 16.0 : 8.0; }
+
+    /// Physical-unit inputs for `PiperInterfaceV2::controlJointMit` after this profile's rules.
+    struct MitWire
+    {
+        double pos_rad, vel, kp, kd, torque;
+    };
+
+    /// Apply the MIT rules for `joint` (0-5): position clamped to the joint limits, torque
+    /// scaled and clamped as the firmware expects, then the firmware's sign flip.
+    MitWire mitWire(size_t joint, double pos_rad, double vel, double kp, double kd, double torque_nm) const;
+
+    /// Value for `PiperInterfaceV2::controlJointCpvPosition`: clamped to the joint limits, then
+    /// sign-flipped where the firmware needs it.
+    double cpvPositionWire(size_t joint, double pos_rad) const;
+
+    /// CPV velocity reference [rad/s] after the firmware's sign flip.
+    double cpvVelocityWire(size_t joint, double vel) const { return vel * cpv_velocity_sign.at(joint); }
+
+    /// Clamp a joint position to this model's limits.
+    double clampPosition(size_t joint, double pos_rad) const;
 };
 
 } // namespace piper_cpp

@@ -197,4 +197,25 @@ double ArmProfile::mitTorqueToWire(size_t j, double torque_nm) const
     return t / torque_c.at(j);
 }
 
+double ArmProfile::clampPosition(size_t j, double pos_rad) const
+{
+    const auto &lim = joint_limits_rad.at(j);
+    return std::clamp(pos_rad, lim[0], lim[1]);
+}
+
+ArmProfile::MitWire ArmProfile::mitWire(
+    size_t j, double pos_rad, double vel, double kp, double kd, double torque_nm
+) const
+{
+    const double s = mit_sign.at(j);
+    return MitWire{
+        s * clampPosition(j, pos_rad), s * vel, kp, kd, s * mitTorqueToWire(j, torque_nm),
+    };
+}
+
+double ArmProfile::cpvPositionWire(size_t j, double pos_rad) const
+{
+    return cpv_position_sign.at(j) * clampPosition(j, pos_rad);
+}
+
 } // namespace piper_cpp
