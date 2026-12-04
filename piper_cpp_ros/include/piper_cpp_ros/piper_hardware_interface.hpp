@@ -102,7 +102,7 @@ private:
     /// Which arm joint an interface name ("<joint>/<iface>") belongs to, or -1.
     int jointIndex(const std::string& full_name, std::string& iface) const;
     bool sendModeFrame();
-    hardware_interface::return_type failWrite(const char* what);
+    hardware_interface::return_type failWrite(const char* what, double dt);
 
     // ---- configuration ----
     std::string can_interface_ = "can0";
@@ -148,7 +148,9 @@ private:
     bool mode_dirty_ = true;
     bool first_cpv_frame_ = true;
     double since_mode_frame_ = 0.0;
-    int consecutive_tx_failures_ = 0;
+    double tx_failure_time_ = 0.0;  ///< s of continuous send failures
+    PerJoint cpv_last_wire_{};       ///< last CPV wire value sent per joint
+    PerJoint cpv_since_send_{};      ///< s since that joint's last CPV frame
     std::array<double, kArmJoints> disabled_since_{}; ///< wall time a drive first read faulty, 0 = healthy
     static constexpr double kDisabledDebounce = 0.1;  ///< s a drive may read disabled before it is a fault
     static constexpr double kFaultDebounce = 0.075;   ///< s a drive fault must persist (a few status frames)

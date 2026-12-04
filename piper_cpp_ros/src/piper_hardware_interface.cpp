@@ -23,7 +23,8 @@ namespace
 constexpr auto kLogger = "PiperHardware";
 constexpr const char* kKp = "kp";
 constexpr const char* kKd = "kd";
-constexpr int kMaxConsecutiveTxFailures = 10;
+constexpr double kMaxTxFailureTime = 0.2;  // s of continuous send failures before giving up
+constexpr double kCpvKeepAlive = 0.1;       // s between re-sends of an unchanged CPV target
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 rclcpp::Logger logger() { return rclcpp::get_logger(kLogger); }
@@ -395,7 +396,8 @@ hardware_interface::CallbackReturn PiperHardware::on_activate(const rclcpp_lifec
     mode_ = driveModeFor(claims_).value_or(DriveMode::Hold);
     mode_dirty_ = true;
     first_cpv_frame_ = true;
-    consecutive_tx_failures_ = 0;
+    tx_failure_time_ = 0.0;
+    cpv_since_send_.fill(1.0);
     disabled_since_.fill(0.0);
     active_.store(true, std::memory_order_release);
     RCLCPP_INFO(logger(), "Active, mode %s, holding the current pose", toString(mode_));
@@ -583,6 +585,7 @@ hardware_interface::return_type
         mode_ = pending_mode_;
         mode_dirty_ = true;
         first_cpv_frame_ = true;
+        cpv_since_send_.fill(1.0);
     }
     return hardware_interface::return_type::OK;
 }
@@ -713,14 +716,15 @@ hardware_interface::return_type PiperHardware::read(const rclcpp::Time&, const r
     return hardware_interface::return_type::OK;
 }
 
-hardware_interface::return_type PiperHardware::failWrite(const char* what)
+hardware_interface::return_type PiperHardware::failWrite(const char* what, double dt)
 {
-    if (++consecutive_tx_failures_ < kMaxConsecutiveTxFailures)
-        return hardware_interface::return_type::OK; // a dropped frame now and then is tolerable
+    tx_failure_time_ += dt;
+    if (tx_failure_time_ < kMaxTxFailureTime)
+        return hardware_interface::return_type::OK; // ride out short congestion: frames are re-sent
     const int err = piper_ ? piper_->lastSendErrno() : 0;
     RCLCPP_ERROR(
-        logger(), "%d consecutive send failures (%s): %s, %llu frames dropped in total", consecutive_tx_failures_,
-        what, err ? std::strerror(err) : "frame refused by the encoder",
+        logger(), "send failures for %.0f ms (%s): %s, %llu frames dropped in total", tx_failure_time_ * 1e3, what,
+        err ? std::strerror(err) : "frame refused by the encoder",
         static_cast<unsigned long long>(piper_ ? piper_->txDropped() : 0)
     );
     return hardware_interface::return_type::ERROR;
@@ -736,7 +740,7 @@ hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const 
     const double dt = std::clamp(period.seconds(), 1e-4, 0.1);
     since_mode_frame_ += dt;
     if ((mode_dirty_ || since_mode_frame_ >= mode_refresh_period_) && !sendModeFrame())
-        return failWrite("mode frame");
+        return failWrite("mode frame", dt);
 
     bool ok = true;
     if (mode_ == DriveMode::Mit)
@@ -768,8 +772,16 @@ hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const 
             const double desired = mode_ == DriveMode::Cpv ? orFallback(cmd_pos_[j], sent_pos_[j]) : sent_pos_[j];
             sent_pos_[j] = stepTowards(sent_pos_[j], profile_.clampPosition(j, desired), max_step);
             const double wire = profile_.cpvPositionWire(j, sent_pos_[j]);
+            // Only changed targets go out every cycle; an unchanged one is refreshed at 10 Hz. The
+            // USB-CAN adapter cannot carry six frames every 5 ms next to the arm's own feedback
+            // (EAGAIN on trc-robotics-4), and a held target needs no stream.
+            cpv_since_send_[j] += dt;
+            if (repeats == 1 && std::fabs(wire - cpv_last_wire_[j]) < 1e-6 && cpv_since_send_[j] < kCpvKeepAlive)
+                continue;
             for (int r = 0; r < repeats; ++r)
                 ok &= piper_->controlJointCpvPosition(static_cast<uint8_t>(j + 1), wire);
+            cpv_last_wire_[j] = wire;
+            cpv_since_send_[j] = 0.0;
         }
     }
 
@@ -793,8 +805,8 @@ hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const 
     }
 
     if (!ok)
-        return failWrite("command frames");
-    consecutive_tx_failures_ = 0;
+        return failWrite("command frames", dt);
+    tx_failure_time_ = 0.0;
     return hardware_interface::return_type::OK;
 }
 
