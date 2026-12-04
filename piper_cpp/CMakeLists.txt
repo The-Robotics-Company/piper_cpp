@@ -55,6 +55,7 @@ add_piper_executable(piper_set_zero piper_set_zero.cpp)
 add_piper_executable(piper_set_role piper_set_role.cpp)
 add_piper_executable(piper_read_firmware piper_read_firmware.cpp)
 add_piper_executable(piper_reset piper_reset.cpp)
+add_piper_executable(piper_probe piper_probe.cpp)
 
 option(BUILD_TESTING "Build the unit tests (requires GTest)" ON)
 if(BUILD_TESTING)
@@ -83,6 +84,7 @@ install(TARGETS piper_cpp_can_utils_demo
         piper_set_role
         piper_read_firmware
         piper_reset
+        piper_probe
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

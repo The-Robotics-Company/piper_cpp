@@ -252,6 +252,9 @@ private:
 
     void handleCpv(size_t j, const can_frame &f)
     {
+        // The real arm (S-V1.8-9) ignores CPV frames unless in CAN control with MOVE CPV.
+        if (ctrl_mode_ != 0x01 || move_mode_ != 0x05)
+            return;
         const uint8_t *d = f.data;
         const char mode = static_cast<char>(d[0]);
         const char a = static_cast<char>(d[1]), b = static_cast<char>(d[2]);
@@ -260,8 +263,8 @@ private:
         {
             if (a == 'p' && b == 'o')
                 target_[j] = value * 1e-3 * kPi / 180.0 * profile_.cpv_position_sign[j];
-            else if (a == 'v' && b == 'v')
-                vv_[j] = value;
+            else if (a == 'v' && b == 'v' && enabled_[j])
+                vv_[j] = value; // the real drive only keeps a budget written while enabled
             send(f.can_id, {0xAC});
         }
         else if (mode == 'r')

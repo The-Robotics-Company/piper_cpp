@@ -226,14 +226,16 @@ public:
         return write(sock_, &frame, sizeof(frame)) > 0;
     }
 
-    /// Send one frame without blocking and without allocating, for control loops. A full
-    /// transmit queue (EAGAIN/ENOBUFS) returns false and counts as a dropped frame rather than
-    /// stalling the caller.
-    bool sendFrame(const struct can_frame& frame)
+    /// Send one frame without allocating. With `nonblocking`, a full transmit queue
+    /// (EAGAIN/ENOBUFS) returns false at once instead of stalling the caller, as a control loop
+    /// needs; either way a failed send counts as a dropped frame. (A raw CAN socket reports a
+    /// full queue with ENOBUFS even when blocking; the difference matters for other transports.)
+    bool sendFrame(const struct can_frame& frame, bool nonblocking = false)
     {
         if (sock_ < 0)
             return false;
-        if (::send(sock_, &frame, sizeof(frame), MSG_DONTWAIT | MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(frame)))
+        const int flags = MSG_NOSIGNAL | (nonblocking ? MSG_DONTWAIT : 0);
+        if (::send(sock_, &frame, sizeof(frame), flags) == static_cast<ssize_t>(sizeof(frame)))
             return true;
         tx_dropped_.fetch_add(1, std::memory_order_relaxed);
         return false;

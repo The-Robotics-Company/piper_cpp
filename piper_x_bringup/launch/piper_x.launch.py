@@ -10,7 +10,8 @@ switch with `ros2 control switch_controllers --activate X --deactivate arm_contr
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
+from launch.conditions import IfCondition
+from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
@@ -19,6 +20,8 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     can_interface = LaunchConfiguration("can_interface")
     use_mock_hardware = LaunchConfiguration("use_mock_hardware")
+    hardware_state = LaunchConfiguration("hardware_state")
+    start_controllers = LaunchConfiguration("start_controllers")
 
     description = ParameterValue(
         Command([
@@ -35,11 +38,20 @@ def generate_launch_description():
         args = [name, "--controller-manager", "/controller_manager"]
         if inactive:
             args.append("--inactive")
-        return Node(package="controller_manager", executable="spawner", arguments=args, output="screen")
+        return Node(
+            package="controller_manager", executable="spawner", arguments=args, output="screen",
+            condition=IfCondition(start_controllers),
+        )
 
     return LaunchDescription([
         DeclareLaunchArgument("can_interface", default_value="can0"),
         DeclareLaunchArgument("use_mock_hardware", default_value="false"),
+        DeclareLaunchArgument(
+            "hardware_state", default_value="active",
+            description="State the arm component starts in: unconfigured, inactive or active. "
+                        "Use inactive to stop after configure (firmware read, CPV budgets) for bring-up.",
+        ),
+        DeclareLaunchArgument("start_controllers", default_value="true"),
         Node(
             package="robot_state_publisher",
             executable="robot_state_publisher",
@@ -49,7 +61,13 @@ def generate_launch_description():
         Node(
             package="controller_manager",
             executable="ros2_control_node",
-            parameters=[controllers],
+            parameters=[
+                controllers,
+                {"hardware_components_initial_state.unconfigured": PythonExpression(
+                    ["['piper_x'] if '", hardware_state, "' == 'unconfigured' else ['']"])},
+                {"hardware_components_initial_state.inactive": PythonExpression(
+                    ["['piper_x'] if '", hardware_state, "' == 'inactive' else ['']"])},
+            ],
             remappings=[("~/robot_description", "/robot_description")],
             output="screen",
         ),

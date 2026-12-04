@@ -8,7 +8,8 @@ pid=$!
 trap 'kill -INT $pid 2>/dev/null; sleep 2; kill -9 $pid 2>/dev/null; rm -f "$log"' EXIT
 for _ in $(seq 60); do
   out="$(ros2 control list_controllers 2>/dev/null || true)"
-  if grep -q "arm_effort_controller" <<<"$out" && grep -q "arm_controller.*active" <<<"$out"; then break; fi
+  # Done once all six are listed and none is still being configured.
+  if [[ "$(grep -cE '\s(active|inactive)\s*$' <<<"$out")" -ge 6 ]]; then break; fi
   sleep 1
 done
 echo "$out"

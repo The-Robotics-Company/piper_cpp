@@ -503,9 +503,9 @@ bool PiperInterfaceV2::sendPiperMsg(const PiperMessage &msg)
         std::cerr << "Error: Failed to encode Piper message.\n";
         return false;
     }
-    // Non-blocking and allocation-free: this runs inside control loops. A dropped frame is
-    // counted by the transport (see `txDropped()`) and reported to the caller via `false`.
-    return arm_can_->sendFrame(tx);
+    // Allocation-free; non-blocking when the caller asked for it (control loops). A dropped
+    // frame is counted by the transport (see `txDropped()`) and reported via `false`.
+    return arm_can_->sendFrame(tx, nonblocking_send_.load(std::memory_order_relaxed));
 }
 
 bool PiperInterfaceV2::enableRobot()

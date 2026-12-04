@@ -166,7 +166,13 @@ TEST_F(HardwareTest, ConfiguresFromTheDetectedFirmware)
     ASSERT_EQ(hw_.on_configure(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
     EXPECT_EQ(hw_.profile().firmware, piper_cpp::FirmwareProfile::V189);
     EXPECT_EQ(hw_.profile().protocolVersion(), 3);
-    // The fake's CPV velocity budget starts at 0; configure must raise it.
+}
+
+TEST_F(HardwareTest, ActivationRaisesZeroCpvBudgets)
+{
+    configureAndActivate();
+    // The fake's CPV velocity budget starts at 0 and, like the real drive, only takes a write
+    // while enabled; activation must have raised it.
     for (size_t j = 0; j < 6; ++j)
         EXPECT_EQ(arm().contourVelocity(j), 3000);
 }

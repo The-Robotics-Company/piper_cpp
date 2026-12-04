@@ -543,6 +543,10 @@ public:
     /// The arm must be in `MoveMode::MoveCPV`. Does not apply model sign rules (see ArmProfile).
     bool controlJointCpvPosition(uint8_t joint, double pos_rad);
 
+    /// Make every send return at once when the transmit queue is full (for real-time control
+    /// loops) instead of waiting. Off by default.
+    void setNonBlockingSend(bool on) { nonblocking_send_.store(on, std::memory_order_relaxed); }
+
     /// Frames dropped because the CAN transmit queue was full.
     uint64_t txDropped() const { return arm_can_ ? arm_can_->txDropped() : 0; }
 
@@ -736,6 +740,7 @@ private:
         bool (*accept)(const ArmMsgCpvParam &, CpvParamType), CpvParamType param
     ) const;
 
+    std::atomic<bool> nonblocking_send_{false};
     mutable std::mutex cpv_mutex_;
     mutable std::condition_variable cpv_cv_;
     std::array<CpvReply, 6> cpv_replies_{};

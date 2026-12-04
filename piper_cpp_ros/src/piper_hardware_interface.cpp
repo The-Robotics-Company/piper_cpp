@@ -258,28 +258,12 @@ hardware_interface::CallbackReturn PiperHardware::on_configure(const rclcpp_life
         piper_.reset();
         return hardware_interface::CallbackReturn::ERROR;
     }
+    piper_->setNonBlockingSend(true); // write() must never stall on a full CAN queue
     RCLCPP_INFO(
         logger(), "Connected: firmware %s, profile %s, protocol V%d", firmware_.toString().c_str(),
         piper_cpp::toString(profile_.firmware).c_str(), profile_.protocolVersion()
     );
 
-    // A CPV velocity budget of 0 makes a joint accept every target and never move.
-    using namespace std::chrono_literals;
-    const auto budget = static_cast<int32_t>(std::lround(cpv_contour_velocity_ * 1000.0));
-    for (uint8_t j = 1; j <= kArmJoints; ++j)
-    {
-        const auto vv = piper_->readCpvParam(j, piper_cpp::CpvParamType::ContourVelocity, 300ms);
-        if (!vv)
-        {
-            RCLCPP_WARN(logger(), "Joint %u: no answer reading the CPV velocity budget", j);
-            continue;
-        }
-        if (*vv == 0 && !piper_->writeCpvParam(j, piper_cpp::CpvParamType::ContourVelocity, budget, 300ms))
-        {
-            RCLCPP_ERROR(logger(), "Joint %u: CPV velocity budget is 0 and could not be set", j);
-            return hardware_interface::CallbackReturn::ERROR;
-        }
-    }
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -356,6 +340,29 @@ hardware_interface::CallbackReturn PiperHardware::on_activate(const rclcpp_lifec
             return hardware_interface::CallbackReturn::ERROR;
         }
         std::this_thread::sleep_for(20ms);
+    }
+
+    // A CPV velocity budget of 0 makes a joint accept every target and never move. On S-V1.8-9
+    // the drives only answer CPV parameter frames in CAN control with MOVE CPV selected, and a
+    // written budget only sticks once the drive is enabled, so check it here, read back.
+    const auto budget = static_cast<int32_t>(std::lround(cpv_contour_velocity_ * 1000.0));
+    for (uint8_t j = 1; j <= kArmJoints; ++j)
+    {
+        auto vv = piper_->readCpvParam(j, piper_cpp::CpvParamType::ContourVelocity, 300ms);
+        if (vv && *vv == 0)
+        {
+            piper_->writeCpvParam(j, piper_cpp::CpvParamType::ContourVelocity, budget, 300ms);
+            vv = piper_->readCpvParam(j, piper_cpp::CpvParamType::ContourVelocity, 300ms);
+        }
+        if (!vv || *vv <= 0)
+        {
+            RCLCPP_ERROR(
+                logger(), "Joint %u: CPV velocity budget is %s; CPV targets would be ignored", j,
+                vv ? "0 and could not be set" : "unreadable"
+            );
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        RCLCPP_INFO(logger(), "Joint %u: CPV velocity budget %.3f rad/s", j, *vv / 1000.0);
     }
 
     if (with_gripper_)
