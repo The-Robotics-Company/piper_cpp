@@ -8,5 +8,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-jazzy-joint-state-broadcaster ros-jazzy-joint-trajectory-controller \
       ros-jazzy-forward-command-controller ros-jazzy-position-controllers \
       ros-jazzy-xacro ros-jazzy-pinocchio ros-jazzy-realtime-tools \
+      ros-jazzy-robot-state-publisher liburdfdom-tools \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /ws

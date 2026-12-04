@@ -41,4 +41,5 @@ cmake-build-*/
 test_results/
 
 piper_ros/
-piper_sdk/.dev/ws/
+piper_sdk/
+.dev/ws/

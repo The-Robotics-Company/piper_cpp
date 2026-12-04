@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<!-- ros2_control block for one PiPER-X. Command interfaces decide the drive mode (see
+     piper_cpp_ros): position only -> CPV streaming; position+velocity / position+effort / effort
+     -> MIT impedance with host-side gravity compensation. -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="piper_x_ros2_control"
+               params="name prefix:='' can_interface:=can0 use_mock_hardware:=false with_gripper:=true
+                       default_kp:='10 10 10 10 10 10' default_kd:='0.8 0.8 0.8 0.8 0.8 0.8'">
+    <ros2_control name="${name}" type="system">
+      <hardware>
+        <xacro:if value="${use_mock_hardware}">
+          <plugin>mock_components/GenericSystem</plugin>
+          <param name="calculate_dynamics">true</param>
+        </xacro:if>
+        <xacro:unless value="${use_mock_hardware}">
+          <plugin>piper_cpp_ros/PiperHardware</plugin>
+          <param name="can_interface">${can_interface}</param>
+          <param name="arm_model">piper_x</param>
+          <param name="default_kp">${default_kp}</param>
+          <param name="default_kd">${default_kd}</param>
+        </xacro:unless>
+      </hardware>
+      <xacro:macro name="arm_joint" params="n">
+        <joint name="${prefix}joint${n}">
+          <command_interface name="position"/>
+          <command_interface name="velocity"/>
+          <command_interface name="effort"/>
+          <state_interface name="position"/>
+          <state_interface name="velocity"/>
+          <state_interface name="effort"/>
+        </joint>
+      </xacro:macro>
+      <xacro:arm_joint n="1"/>
+      <xacro:arm_joint n="2"/>
+      <xacro:arm_joint n="3"/>
+      <xacro:arm_joint n="4"/>
+      <xacro:arm_joint n="5"/>
+      <xacro:arm_joint n="6"/>
+      <xacro:if value="${with_gripper}">
+        <!-- Total jaw opening in metres (0 closed .. 0.1 open); effort is the grip force limit. -->
+        <joint name="${prefix}gripper">
+          <command_interface name="position">
+            <param name="min">0.0</param>
+            <param name="max">0.1</param>
+          </command_interface>
+          <state_interface name="position"/>
+          <state_interface name="effort"/>
+        </joint>
+      </xacro:if>
+    </ros2_control>
+  </xacro:macro>
+</robot>

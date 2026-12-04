@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!-- Two PiPER-X arms, left_ and right_, each its own ros2_control component on its own CAN link.
+     The mount poses are placeholders: set them to the bench geometry. -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="piper_x_bimanual">
+  <xacro:arg name="left_can_interface" default="can_left"/>
+  <xacro:arg name="right_can_interface" default="can_right"/>
+  <xacro:arg name="use_mock_hardware" default="false"/>
+  <xacro:arg name="arm_spacing" default="0.568"/>
+  <xacro:include filename="$(find piper_x_description)/urdf/piper_x_macro.xacro"/>
+  <xacro:include filename="$(find piper_x_description)/urdf/piper_x.ros2_control.xacro"/>
+
+  <link name="world"/>
+  <xacro:piper_x prefix="left_" parent="world">
+    <origin xyz="0 ${$(arg arm_spacing) / 2} 0" rpy="0 0 0"/>
+  </xacro:piper_x>
+  <xacro:piper_x prefix="right_" parent="world">
+    <origin xyz="0 ${-$(arg arm_spacing) / 2} 0" rpy="0 0 0"/>
+  </xacro:piper_x>
+  <xacro:piper_x_ros2_control name="left_piper_x" prefix="left_"
+                              can_interface="$(arg left_can_interface)"
+                              use_mock_hardware="$(arg use_mock_hardware)"/>
+  <xacro:piper_x_ros2_control name="right_piper_x" prefix="right_"
+                              can_interface="$(arg right_can_interface)"
+                              use_mock_hardware="$(arg use_mock_hardware)"/>
+</robot>
