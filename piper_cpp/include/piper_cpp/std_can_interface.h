@@ -237,9 +237,13 @@ public:
         const int flags = MSG_NOSIGNAL | (nonblocking ? MSG_DONTWAIT : 0);
         if (::send(sock_, &frame, sizeof(frame), flags) == static_cast<ssize_t>(sizeof(frame)))
             return true;
+        last_send_errno_.store(errno, std::memory_order_relaxed);
         tx_dropped_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+
+    /// errno of the most recent failed `sendFrame()`, 0 if none failed.
+    int lastSendErrno() const { return last_send_errno_.load(std::memory_order_relaxed); }
 
     /// Frames `sendFrame()` could not queue since construction.
     uint64_t txDropped() const { return tx_dropped_.load(std::memory_order_relaxed); }
@@ -293,6 +297,7 @@ private:
     };
     CanCallback callback_;
     std::atomic<uint64_t> tx_dropped_{0};
+    std::atomic<int> last_send_errno_{0};
 };
 
 } // namespace piper_cpp

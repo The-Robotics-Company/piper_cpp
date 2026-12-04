@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <thread>
@@ -654,18 +655,25 @@ hardware_interface::return_type PiperHardware::read(const rclcpp::Time&, const r
         for (std::size_t j = 0; j < kArmJoints; ++j)
         {
             const auto& drive = low.value.low_spd_feedbacks[j];
-            // Hard faults stop at once. A drive reading de-energised is only a fault once it has
-            // stayed so for a moment: a single status frame with the enable bit clear was seen
-            // on S-V1.8-9 while the drive kept holding.
-            const char* f = driveFault(drive, false);
-            if (!f && active && !drive.foc_status.driver_enable_status)
+            // A drive fault only counts once it persists for a few status frames. Seen on
+            // S-V1.8-9: single frames with the enable bit clear, and one with nearly every fault
+            // bit set (0xFB) during a supply dip under load, each followed by healthy frames.
+            const char* f = driveFault(drive, active);
+            if (f)
             {
+                const double debounce =
+                    driveFault(drive, false) ? kFaultDebounce : kDisabledDebounce; // hard fault or de-energised
                 if (disabled_since_[j] == 0.0)
                     disabled_since_[j] = now;
-                else if (now - disabled_since_[j] > kDisabledDebounce)
-                    f = "drive de-energised";
+                if (now - disabled_since_[j] < debounce)
+                    f = nullptr;
+                else
+                    RCLCPP_ERROR(
+                        logger(), "Joint %zu drive status 0x%02X for %.0f ms, bus %.1f V", j + 1,
+                        drive.foc_status_code, (now - disabled_since_[j]) * 1e3, drive.vol / 10.0
+                    );
             }
-            else if (drive.foc_status.driver_enable_status)
+            else
                 disabled_since_[j] = 0.0;
             if (f)
             {
@@ -709,7 +717,12 @@ hardware_interface::return_type PiperHardware::failWrite(const char* what)
 {
     if (++consecutive_tx_failures_ < kMaxConsecutiveTxFailures)
         return hardware_interface::return_type::OK; // a dropped frame now and then is tolerable
-    RCLCPP_ERROR(logger(), "%d consecutive send failures (%s)", consecutive_tx_failures_, what);
+    const int err = piper_ ? piper_->lastSendErrno() : 0;
+    RCLCPP_ERROR(
+        logger(), "%d consecutive send failures (%s): %s, %llu frames dropped in total", consecutive_tx_failures_,
+        what, err ? std::strerror(err) : "frame refused by the encoder",
+        static_cast<unsigned long long>(piper_ ? piper_->txDropped() : 0)
+    );
     return hardware_interface::return_type::ERROR;
 }
 
@@ -760,12 +773,15 @@ hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const 
         }
     }
 
-    if (with_gripper_)
+    if (with_gripper_ && gripper_cmd_pos_ == gripper_cmd_pos_) // NaN: nobody commands the gripper
     {
         gripper_since_send_ += dt;
         const auto& range = profile_.gripper_range_m;
-        const double g = std::clamp(orFallback(gripper_cmd_pos_, gripper_state_pos_), range[0], range[1]);
-        if (std::fabs(g - gripper_sent_pos_) > 1e-4 || gripper_since_send_ > 0.1)
+        const double g = std::clamp(gripper_cmd_pos_, range[0], range[1]);
+        // Only on a real change, at most 20 Hz, plus a 2 Hz keep-alive: feedback noise must not
+        // turn into a gripper frame every cycle.
+        const bool changed = std::fabs(g - gripper_sent_pos_) > 5e-4;
+        if ((changed && gripper_since_send_ >= 0.05) || gripper_since_send_ > 0.5)
         {
             const auto effort = static_cast<uint16_t>(std::lround(gripper_max_effort_nm_ * 1000.0));
             ok &= piper_->controlGripper(
