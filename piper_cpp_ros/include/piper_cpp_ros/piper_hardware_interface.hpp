@@ -19,6 +19,7 @@
 #include "piper_cpp/arm_profile.h"
 #include "piper_cpp/connect.h"
 #include "piper_cpp_ros/control_logic.hpp"
+#include "piper_cpp_ros/gravity_model.hpp"
 
 namespace piper_cpp
 {
@@ -48,10 +49,15 @@ namespace piper_cpp_ros
 ///   cpv_contour_velocity   rad/s written to drives whose CPV velocity budget is 0 (default 3.0)
 ///   mode_refresh_period    s, how often the mode frame (0x151) is re-sent (default 0.5)
 ///   gripper_max_effort     N*m grip effort limit, 0-5 (default 1.0)
+///   gravity_compensation   add the URDF gravity torque to MIT commands (default true)
+///   payload_mass           kg carried by the last arm link (default 0)
+///   payload_com            "x y z" of the payload in the last arm link frame (default 0 0 0)
 ///
 /// Joints: six arm joints (motors 1-6 in declaration order), then optionally the gripper
 /// (total jaw opening in metres). Arm command interfaces: any of position, velocity, effort,
-/// kp, kd. A `<gpio>` may expose state interfaces arm_status, ctrl_mode, mode_feed, err_code,
+/// kp, kd. In MIT mode the effort command is torque on top of gravity compensation, as on
+/// arms whose controllers compensate gravity themselves. Arm state interfaces: position,
+/// velocity, effort and gravity_effort (the compensation torque). A `<gpio>` may expose state interfaces arm_status, ctrl_mode, mode_feed, err_code,
 /// fault, drive_mode and tx_dropped.
 ///
 /// Lifecycle: activate enables the six joint drives and holds the current pose; deactivate
@@ -112,6 +118,9 @@ private:
     double mode_refresh_period_ = 0.5;
     double gripper_max_effort_nm_ = 1.0;
     bool with_gripper_ = false;
+    bool gravity_compensation_ = true;
+    GravityPayload payload_;
+    std::unique_ptr<GravityModel> gravity_model_;
 
     // ---- hardware ----
     std::unique_ptr<piper_cpp::PiperInterfaceV2> piper_;
@@ -123,6 +132,7 @@ private:
     PerJoint state_pos_{}, state_vel_{}, state_eff_{};
     PerJoint cmd_pos_{}, cmd_vel_{}, cmd_eff_{}, cmd_kp_{}, cmd_kd_{};
     PerJoint sent_pos_{}; ///< last CPV target sent, the base of the rate limit
+    PerJoint gravity_{};  ///< gravity torque at the measured pose, N*m
     double gripper_state_pos_ = 0.0, gripper_state_eff_ = 0.0, gripper_cmd_pos_ = 0.0;
     double gripper_sent_pos_ = -1.0, gripper_since_send_ = 0.0;
 

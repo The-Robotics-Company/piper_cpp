@@ -15,9 +15,11 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(piper_cpp REQUIRED)
+find_package(pinocchio REQUIRED)
 
 add_library(piper_cpp_ros SHARED
   src/control_logic.cpp
+  src/gravity_model.cpp
   src/piper_hardware_interface.cpp
 )
 target_compile_features(piper_cpp_ros PUBLIC cxx_std_17)
@@ -31,7 +33,7 @@ ament_target_dependencies(piper_cpp_ros
   hardware_interface
   pluginlib
 )
-target_link_libraries(piper_cpp_ros piper_cpp::piper_cpp)
+target_link_libraries(piper_cpp_ros piper_cpp::piper_cpp pinocchio::pinocchio)
 
 pluginlib_export_plugin_description_file(hardware_interface piper_cpp_ros.xml)
 
@@ -53,9 +55,13 @@ if(BUILD_TESTING)
   target_link_libraries(control_logic_test piper_cpp_ros)
   ament_add_gtest(hardware_interface_test test/hardware_interface_test.cpp TIMEOUT 120)
   target_link_libraries(hardware_interface_test piper_cpp_ros)
+  find_package(ament_index_cpp REQUIRED)
+  ament_add_gtest(gravity_model_test test/gravity_model_test.cpp TIMEOUT 120)
+  target_link_libraries(gravity_model_test piper_cpp_ros)
+  ament_target_dependencies(gravity_model_test ament_index_cpp)
 endif()
 
 ament_export_targets(export_piper_cpp_ros HAS_LIBRARY_TARGET)
-ament_export_dependencies(rclcpp rclcpp_lifecycle hardware_interface pluginlib piper_cpp)
+ament_export_dependencies(rclcpp rclcpp_lifecycle hardware_interface pluginlib piper_cpp pinocchio)
 
 ament_package()

@@ -9,6 +9,7 @@
 #include <map>
 #include <thread>
 
+#include "ament_index_cpp/get_package_share_directory.hpp"
 #include "hardware_interface/component_parser.hpp"
 #include "piper_cpp/std_can_interface.h"
 #include "piper_cpp/testing/fake_arm.h"
@@ -59,10 +60,24 @@ std::string urdf()
              <state_interface name="drive_mode"/></gpio></ros2_control></robot>)";
 }
 
+std::string piperXUrdf()
+{
+    const auto share = ament_index_cpp::get_package_share_directory("piper_x_description");
+    const std::string cmd = "xacro " + share + "/urdf/piper_x.urdf.xacro";
+    std::unique_ptr<FILE, int (*)(FILE*)> pipe(popen(cmd.c_str(), "r"), pclose);
+    std::string out;
+    char buf[4096];
+    while (size_t n = fread(buf, 1, sizeof(buf), pipe.get()))
+        out.append(buf, n);
+    return out;
+}
+
 /// One plugin instance wired to a FakeArm per transport the plugin opens.
 class HardwareTest : public ::testing::Test
 {
 protected:
+    virtual std::string description() { return urdf(); }
+
     void SetUp() override
     {
         PiperHardware::setTransportFactoryForTesting(
@@ -77,7 +92,7 @@ protected:
             }
         );
         hardware_interface::HardwareComponentInterfaceParams params;
-        params.hardware_info = hardware_interface::parse_control_resources_from_urdf(urdf()).at(0);
+        params.hardware_info = hardware_interface::parse_control_resources_from_urdf(description()).at(0);
         ASSERT_EQ(hw_.on_init(params), CallbackReturn::SUCCESS);
         for (auto& s : hw_.export_state_interfaces())
             states_.emplace(s.get_name(), std::move(s));
@@ -271,4 +286,31 @@ TEST_F(HardwareTest, GripperFollowsItsCommand)
     command("gripper/position", 0.5); // clamped to the 0.1 m stroke
     ASSERT_EQ(spin(100ms), return_type::OK);
     EXPECT_NEAR(arm().gripperWidth(), 0.1, 1e-6);
+}
+
+/// The real PiPER-X description: joint names, limits, gravity model.
+class PiperXDescriptionTest : public HardwareTest
+{
+protected:
+    std::string description() override { return piperXUrdf(); }
+};
+
+TEST_F(PiperXDescriptionTest, EffortOnlyMitCarriesGravity)
+{
+    configureAndActivate();
+    ASSERT_EQ(spin(50ms), return_type::OK);
+    const double g2 = state("joint2/gravity_effort");
+    EXPECT_GT(std::fabs(g2), 0.2) << "the shoulder holds the arm at the fake's initial pose";
+    std::vector<std::string> start;
+    for (int i = 1; i <= 6; ++i)
+        start.push_back("joint" + std::to_string(i) + "/effort");
+    ASSERT_EQ(hw_.prepare_command_mode_switch(start, {}), return_type::OK);
+    ASSERT_EQ(hw_.perform_command_mode_switch(start, {}), return_type::OK);
+    command("joint2/effort", 0.5);
+    ASSERT_EQ(spin(100ms), return_type::OK);
+    const auto mit = arm().lastMit(1);
+    EXPECT_NEAR(mit[0], 0.0, 1e-9) << "pure torque: kp = 0";
+    EXPECT_NEAR(mit[1], 0.0, 2e-3) << "pure torque: kd = 0";
+    // J2 of the PiPER-X has c = 1, so the wire torque is the joint torque (12-bit quantised).
+    EXPECT_NEAR(mit[2], state("joint2/gravity_effort") + 0.5, 0.01);
 }

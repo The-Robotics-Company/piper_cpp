@@ -135,6 +135,18 @@ hardware_interface::CallbackReturn
         default_kp_[j] = std::clamp(default_kp_[j], 0.0, max_kp_);
         default_kd_[j] = std::clamp(default_kd_[j], 0.0, max_kd_);
     }
+    gravity_compensation_ = parseBool(param("gravity_compensation").value_or("true"), true);
+    if (!number("payload_mass", payload_.mass, 0.0, 5.0))
+        return hardware_interface::CallbackReturn::ERROR;
+    if (const auto v = param("payload_com"))
+    {
+        std::istringstream in(*v);
+        if (!(in >> payload_.com[0] >> payload_.com[1] >> payload_.com[2]))
+        {
+            RCLCPP_ERROR(logger(), "payload_com='%s' must be three numbers", v->c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    }
     if (param("protocol_version"))
         RCLCPP_WARN(logger(), "protocol_version is ignored: the protocol is chosen from the detected firmware");
     if (const auto v = param("go_to_zero_on_activate"); v && parseBool(*v, false))
@@ -169,7 +181,7 @@ hardware_interface::CallbackReturn
         for (const auto& s : joint.state_interfaces)
         {
             if (s.name != hardware_interface::HW_IF_POSITION && s.name != hardware_interface::HW_IF_VELOCITY &&
-                s.name != hardware_interface::HW_IF_EFFORT)
+                s.name != hardware_interface::HW_IF_EFFORT && s.name != "gravity_effort")
             {
                 RCLCPP_ERROR(logger(), "Joint '%s': unsupported state interface '%s'", joint.name.c_str(), s.name.c_str());
                 return hardware_interface::CallbackReturn::ERROR;
@@ -193,10 +205,30 @@ hardware_interface::CallbackReturn
     cmd_kd_.fill(kNaN);
     gripper_cmd_pos_ = kNaN;
 
+    if (gravity_compensation_)
+    {
+        std::array<std::string, kArmJoints> names;
+        for (std::size_t i = 0; i < kArmJoints; ++i)
+            names[i] = info_.joints[i].name;
+        try
+        {
+            gravity_model_ = std::make_unique<GravityModel>(info_.original_xml, names, payload_);
+        }
+        catch (const std::exception& e)
+        {
+            RCLCPP_ERROR(
+                logger(), "Gravity compensation needs a model of the arm (%s); set gravity_compensation:=false to "
+                          "run without it", e.what()
+            );
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    }
+
     RCLCPP_INFO(
-        logger(), "%s on %s, gripper=%s, max_cpv_velocity=%.2f rad/s, max_position_error=%.2f rad",
-        piper_cpp::toString(model_).c_str(), can_interface_.c_str(), with_gripper_ ? "yes" : "no", max_cpv_velocity_,
-        max_position_error_
+        logger(), "%s on %s, gripper=%s, gravity compensation=%s (payload %.2f kg), max_cpv_velocity=%.2f rad/s, "
+        "max_position_error=%.2f rad",
+        piper_cpp::toString(model_).c_str(), can_interface_.c_str(), with_gripper_ ? "yes" : "no",
+        gravity_model_ ? "on" : "off", payload_.mass, max_cpv_velocity_, max_position_error_
     );
     return hardware_interface::CallbackReturn::SUCCESS;
 }
@@ -404,7 +436,8 @@ std::vector<hardware_interface::StateInterface> PiperHardware::export_state_inte
         {
             double* p = s.name == hardware_interface::HW_IF_POSITION   ? &state_pos_[i]
                         : s.name == hardware_interface::HW_IF_VELOCITY ? &state_vel_[i]
-                                                                       : &state_eff_[i];
+                        : s.name == hardware_interface::HW_IF_EFFORT   ? &state_eff_[i]
+                                                                       : &gravity_[i];
             out.emplace_back(info_.joints[i].name, s.name, p);
         }
     }
@@ -580,6 +613,9 @@ hardware_interface::return_type PiperHardware::read(const rclcpp::Time&, const r
         state_pos_ = {mdToRad(v.joint_1), mdToRad(v.joint_2), mdToRad(v.joint_3),
                       mdToRad(v.joint_4), mdToRad(v.joint_5), mdToRad(v.joint_6)};
     }
+    if (gravity_model_)
+        gravity_ = gravity_model_->compute(state_pos_);
+
     const auto hs = piper_->getArmHighSpeedFeedbacks();
     if (hs.is_valid)
     {
@@ -669,7 +705,7 @@ hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const 
                                                       max_position_error_)
                                         : q;
             const double vel = c.velocity ? orFallback(cmd_vel_[j], 0.0) : 0.0;
-            const double tau = c.effort ? orFallback(cmd_eff_[j], 0.0) : 0.0;
+            const double tau = (c.effort ? orFallback(cmd_eff_[j], 0.0) : 0.0) + gravity_[j];
             const auto w = profile_.mitWire(j, p, vel, kp, kd, tau);
             ok &= piper_->controlJointMit(static_cast<uint8_t>(j + 1), w.pos_rad, w.vel, w.kp, w.kd, w.torque);
         }
