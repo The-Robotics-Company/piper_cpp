@@ -4,7 +4,7 @@
   <name>piper_x_bringup</name>
   <version>0.1.0</version>
   <description>Launch files and controller configuration for the AgileX PiPER-X under ros2_control.</description>
-  <maintainer email="robotics@theroboticscompany.com">The Robotics Company</maintainer>
+  <maintainer email="martin@theroboticscompany.com">Martin Lettry</maintainer>
   <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
