@@ -25,6 +25,7 @@ def generate_launch_description():
     hardware_state = LaunchConfiguration("hardware_state")
     start_controllers = LaunchConfiguration("start_controllers")
     namespace = LaunchConfiguration("namespace")
+    start_broadcaster = LaunchConfiguration("start_broadcaster")
 
     description = ParameterValue(
         Command([
@@ -37,13 +38,13 @@ def generate_launch_description():
     )
     controllers = PathJoinSubstitution([FindPackageShare("piper_x_bringup"), "config", "piper_x_controllers.yaml"])
 
-    def spawner(name, inactive=False):
+    def spawner(name, inactive=False, condition=start_controllers):
         args = [name, "--controller-manager", "controller_manager"]  # relative: stays in the namespace
         if inactive:
             args.append("--inactive")
         return Node(
             package="controller_manager", executable="spawner", arguments=args, output="screen",
-            condition=IfCondition(start_controllers),
+            condition=IfCondition(condition),
         )
 
     nodes = [
@@ -67,7 +68,7 @@ def generate_launch_description():
             remappings=[("~/robot_description", "robot_description")],
             output="screen",
         ),
-        spawner("joint_state_broadcaster"),
+        spawner("joint_state_broadcaster", condition=start_broadcaster),
         spawner("arm_controller"),
         spawner("gripper_controller"),
         spawner("arm_position_controller", inactive=True),
@@ -84,6 +85,10 @@ def generate_launch_description():
                         "Use inactive to stop after configure (firmware read, CPV budgets) for bring-up.",
         ),
         DeclareLaunchArgument("start_controllers", default_value="true"),
+        DeclareLaunchArgument(
+            "start_broadcaster", default_value="true",
+            description="Publish joint_states; read-only, so it also runs with hardware_state:=inactive",
+        ),
         DeclareLaunchArgument("namespace", default_value="", description="ROS namespace for this arm"),
         GroupAction(nodes),
     ])
