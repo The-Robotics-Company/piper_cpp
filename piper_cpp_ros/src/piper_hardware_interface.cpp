@@ -774,7 +774,7 @@ hardware_interface::return_type PiperHardware::write(const rclcpp::Time&, const 
             const double wire = profile_.cpvPositionWire(j, sent_pos_[j]);
             // Only changed targets go out every cycle; an unchanged one is refreshed at 10 Hz. The
             // USB-CAN adapter cannot carry six frames every 5 ms next to the arm's own feedback
-            // (EAGAIN on trc-robotics-4), and a held target needs no stream.
+            // (EAGAIN seen on a bench arm), and a held target needs no stream.
             cpv_since_send_[j] += dt;
             if (repeats == 1 && std::fabs(wire - cpv_last_wire_[j]) < 1e-6 && cpv_since_send_[j] < kCpvKeepAlive)
                 continue;
