@@ -107,6 +107,8 @@ private:
     int jointIndex(const std::string& full_name, std::string& iface) const;
     bool sendModeFrame();
     hardware_interface::return_type failWrite(const char* what, double dt);
+    /// Disable the drives if the arm is at the rest pose; returns whether it did.
+    bool releaseIfAtRest(const char* when);
 
     // ---- configuration ----
     std::string can_interface_ = "can0";

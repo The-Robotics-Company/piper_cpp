@@ -268,6 +268,26 @@ hardware_interface::CallbackReturn PiperHardware::on_configure(const rclcpp_life
         return hardware_interface::CallbackReturn::ERROR;
     }
     piper_->setNonBlockingSend(true); // write() must never stall on a full CAN queue
+
+    // Drives left energised by an earlier session keep heating: release them if the arm is at rest.
+    if (release_at_rest_)
+    {
+        using namespace std::chrono_literals;
+        auto js = piper_->getArmJointStates();
+        for (int i = 0; i < 100 && !js.is_healthy; ++i)
+        {
+            std::this_thread::sleep_for(20ms);
+            js = piper_->getArmJointStates();
+        }
+        std::this_thread::sleep_for(300ms); // low-speed status (enable bits) is slower than joints
+        if (js.is_healthy && piper_->isEnabled())
+        {
+            const auto& v = js.value;
+            state_pos_ = {mdToRad(v.joint_1), mdToRad(v.joint_2), mdToRad(v.joint_3),
+                          mdToRad(v.joint_4), mdToRad(v.joint_5), mdToRad(v.joint_6)};
+            releaseIfAtRest("Configured with the drives energised");
+        }
+    }
     RCLCPP_INFO(
         logger(), "Connected: firmware %s, profile %s, protocol V%d", firmware_.toString().c_str(),
         piper_cpp::toString(profile_.firmware).c_str(), profile_.protocolVersion()
@@ -411,34 +431,37 @@ hardware_interface::CallbackReturn PiperHardware::on_activate(const rclcpp_lifec
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
+bool PiperHardware::releaseIfAtRest(const char* when)
+{
+    // At the rest pose the arm sits on its mechanical stops: release the drives so they stop
+    // heating (an energised idle arm runs hot). Anywhere else disabling would drop the arm, so the
+    // drives keep holding.
+    double worst = 0.0;
+    for (std::size_t j = 0; j < kArmJoints; ++j)
+        worst = std::max(worst, std::fabs(state_pos_[j] - rest_pose_[j]));
+    if (worst > rest_tolerance_)
+    {
+        RCLCPP_WARN(logger(), "%s %.2f rad away from the rest pose: drives keep holding", when, worst);
+        return false;
+    }
+    bool ok = piper_->disableRobot(); // joints 1-6 and the gripper
+    for (int i = 0; ok && i < 50 && piper_->isEnabled(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (ok && !piper_->isEnabled())
+    {
+        RCLCPP_INFO(logger(), "%s at the rest pose: drives released (limp, not heating)", when);
+        return true;
+    }
+    RCLCPP_WARN(logger(), "%s: could not confirm the drives released", when);
+    return false;
+}
+
 hardware_interface::CallbackReturn PiperHardware::on_deactivate(const rclcpp_lifecycle::State&)
 {
     active_.store(false, std::memory_order_release);
-    // At the rest pose the arm sits on its mechanical stops: release the drives so they stop
-    // heating (an energised idle arm runs hot). Anywhere else disabling would drop the arm, so the
-    // drives keep holding their last target.
     if (release_at_rest_ && piper_)
     {
-        double worst = 0.0;
-        for (std::size_t j = 0; j < kArmJoints; ++j)
-            worst = std::max(worst, std::fabs(state_pos_[j] - rest_pose_[j]));
-        if (worst <= rest_tolerance_)
-        {
-            bool ok = piper_->disableRobot(); // joints 1-6 and the gripper
-            for (int i = 0; ok && i < 50 && piper_->isEnabled(); ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (ok && !piper_->isEnabled())
-            {
-                RCLCPP_INFO(logger(), "Inactive at the rest pose: drives released (limp, not heating)");
-                return hardware_interface::CallbackReturn::SUCCESS;
-            }
-            RCLCPP_WARN(logger(), "Could not confirm the drives released; they may still be energised");
-            return hardware_interface::CallbackReturn::SUCCESS;
-        }
-        RCLCPP_WARN(
-            logger(), "Inactive %.2f rad away from the rest pose: drives kept holding (releasing would drop the arm)",
-            worst
-        );
+        releaseIfAtRest("Inactive");
         return hardware_interface::CallbackReturn::SUCCESS;
     }
     RCLCPP_INFO(logger(), "Inactive: no more commands, drives left enabled on their last target");

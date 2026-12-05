@@ -346,3 +346,16 @@ TEST_F(HardwareTest, DeactivatingAtRestReleasesTheDrivesAndActivationReEnables)
     for (size_t j = 0; j < 6; ++j)
         EXPECT_TRUE(arm().enabled(j));
 }
+
+TEST_F(HardwareTest, ConfigureReleasesDrivesLeftEnergisedAtRest)
+{
+    options_.initial_position = {0, 0, 0, 0, 0, 0};
+    configureAndActivate();
+    ASSERT_EQ(hw_.on_cleanup(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS); // a crash: drives stay on
+    for (size_t j = 0; j < 6; ++j)
+        ASSERT_TRUE(arm().enabled(j));
+    ASSERT_EQ(hw_.on_configure(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+    std::this_thread::sleep_for(100ms);
+    for (size_t j = 0; j < 6; ++j)
+        EXPECT_FALSE(arm().enabled(j)) << "a fresh driver releases a resting arm";
+}
