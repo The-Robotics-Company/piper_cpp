@@ -320,3 +320,29 @@ TEST_F(PiperXDescriptionTest, EffortOnlyMitCarriesGravity)
     // J2 of the PiPER-X has c = 1, so the wire torque is the joint torque (12-bit quantised).
     EXPECT_NEAR(mit[2], state("joint2/gravity_effort") + 0.5, 0.01);
 }
+
+TEST_F(HardwareTest, DeactivatingAwayFromRestKeepsTheDrivesHolding)
+{
+    configureAndActivate();
+    ASSERT_EQ(spin(50ms), return_type::OK);
+    ASSERT_EQ(hw_.on_deactivate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+    std::this_thread::sleep_for(100ms);
+    for (size_t j = 0; j < 6; ++j)
+        EXPECT_TRUE(arm().enabled(j)) << "releasing in the air would drop the arm";
+}
+
+TEST_F(HardwareTest, DeactivatingAtRestReleasesTheDrivesAndActivationReEnables)
+{
+    configureAndActivate();
+    ASSERT_EQ(claim({"position"}), return_type::OK);
+    for (int i = 1; i <= 6; ++i)
+        command("joint" + std::to_string(i) + "/position", 0.0);
+    ASSERT_EQ(spin(1000ms), return_type::OK);
+    ASSERT_EQ(hw_.on_deactivate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+    std::this_thread::sleep_for(100ms);
+    for (size_t j = 0; j < 6; ++j)
+        EXPECT_FALSE(arm().enabled(j)) << "joint " << j + 1;
+    ASSERT_EQ(hw_.on_activate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+    for (size_t j = 0; j < 6; ++j)
+        EXPECT_TRUE(arm().enabled(j));
+}

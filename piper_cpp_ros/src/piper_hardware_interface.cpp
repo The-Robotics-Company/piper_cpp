@@ -130,7 +130,8 @@ hardware_interface::CallbackReturn
         !number("max_kd", max_kd_, 0.0, 5.0) || !number("feedback_timeout", feedback_timeout_, 0.01, 5.0) ||
         !number("cpv_contour_velocity", cpv_contour_velocity_, 0.1, 10.0) ||
         !number("mode_refresh_period", mode_refresh_period_, 0.01, 10.0) ||
-        !number("gripper_max_effort", gripper_max_effort_nm_, 0.0, 5.0))
+        !number("gripper_max_effort", gripper_max_effort_nm_, 0.0, 5.0) ||
+        !number("rest_tolerance", rest_tolerance_, 0.0, 0.5))
         return hardware_interface::CallbackReturn::ERROR;
     for (size_t j = 0; j < kArmJoints; ++j)
     {
@@ -148,6 +149,12 @@ hardware_interface::CallbackReturn
             RCLCPP_ERROR(logger(), "payload_com='%s' must be three numbers", v->c_str());
             return hardware_interface::CallbackReturn::ERROR;
         }
+    }
+    release_at_rest_ = parseBool(param("release_at_rest").value_or("true"), true);
+    if (const auto v = param("rest_pose"); v && !parseSix(*v, rest_pose_))
+    {
+        RCLCPP_ERROR(logger(), "rest_pose='%s' must be six numbers", v->c_str());
+        return hardware_interface::CallbackReturn::ERROR;
     }
     if (param("protocol_version"))
         RCLCPP_WARN(logger(), "protocol_version is ignored: the protocol is chosen from the detected firmware");
@@ -406,8 +413,34 @@ hardware_interface::CallbackReturn PiperHardware::on_activate(const rclcpp_lifec
 
 hardware_interface::CallbackReturn PiperHardware::on_deactivate(const rclcpp_lifecycle::State&)
 {
-    // The drives keep their last target; disabling them would drop the arm.
     active_.store(false, std::memory_order_release);
+    // At the rest pose the arm sits on its mechanical stops: release the drives so they stop
+    // heating (an energised idle arm runs hot). Anywhere else disabling would drop the arm, so the
+    // drives keep holding their last target.
+    if (release_at_rest_ && piper_)
+    {
+        double worst = 0.0;
+        for (std::size_t j = 0; j < kArmJoints; ++j)
+            worst = std::max(worst, std::fabs(state_pos_[j] - rest_pose_[j]));
+        if (worst <= rest_tolerance_)
+        {
+            bool ok = piper_->disableRobot(); // joints 1-6 and the gripper
+            for (int i = 0; ok && i < 50 && piper_->isEnabled(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (ok && !piper_->isEnabled())
+            {
+                RCLCPP_INFO(logger(), "Inactive at the rest pose: drives released (limp, not heating)");
+                return hardware_interface::CallbackReturn::SUCCESS;
+            }
+            RCLCPP_WARN(logger(), "Could not confirm the drives released; they may still be energised");
+            return hardware_interface::CallbackReturn::SUCCESS;
+        }
+        RCLCPP_WARN(
+            logger(), "Inactive %.2f rad away from the rest pose: drives kept holding (releasing would drop the arm)",
+            worst
+        );
+        return hardware_interface::CallbackReturn::SUCCESS;
+    }
     RCLCPP_INFO(logger(), "Inactive: no more commands, drives left enabled on their last target");
     return hardware_interface::CallbackReturn::SUCCESS;
 }

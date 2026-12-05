@@ -52,6 +52,9 @@ namespace piper_cpp_ros
 ///   gravity_compensation   add the URDF gravity torque to MIT commands (default true)
 ///   payload_mass           kg carried by the last arm link (default 0)
 ///   payload_com            "x y z" of the payload in the last arm link frame (default 0 0 0)
+///   release_at_rest        on deactivation at the rest pose, disable the drives (default true)
+///   rest_pose / rest_tolerance  six joint angles where the arm rests on its stops (default 0),
+///                          and how close counts as there (default 0.08 rad)
 ///
 /// Joints: six arm joints (motors 1-6 in declaration order), then optionally the gripper
 /// (total jaw opening in metres). Arm command interfaces: any of position, velocity, effort,
@@ -61,8 +64,9 @@ namespace piper_cpp_ros
 /// fault, drive_mode and tx_dropped.
 ///
 /// Lifecycle: activate enables the six joint drives and holds the current pose; deactivate
-/// stops commanding (the drives keep the last target; they are never disabled, which would
-/// drop the arm); an error stops commanding and closes the port.
+/// stops commanding and, at the rest pose only, releases the drives so an idle arm goes limp
+/// instead of heating (anywhere else they keep holding: releasing would drop the arm); an error
+/// stops commanding and closes the port.
 class PiperHardware : public hardware_interface::SystemInterface
 {
 public:
@@ -119,6 +123,9 @@ private:
     double gripper_max_effort_nm_ = 1.0;
     bool with_gripper_ = false;
     bool gravity_compensation_ = true;
+    bool release_at_rest_ = true;    ///< disable the drives when deactivated at the rest pose
+    PerJoint rest_pose_{};           ///< rad; the arm rests on its stops here (PiPER-X: all zero)
+    double rest_tolerance_ = 0.08;   ///< rad, per joint
     GravityPayload payload_;
     std::unique_ptr<GravityModel> gravity_model_;
 
