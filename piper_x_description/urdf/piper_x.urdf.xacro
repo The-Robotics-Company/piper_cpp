@@ -5,6 +5,10 @@
   <xacro:arg name="can_interface" default="can0"/>
   <xacro:arg name="use_mock_hardware" default="false"/>
   <xacro:arg name="with_gripper" default="true"/>
+  <!-- Where an idle arm is released (the drives go limp only within rest_tolerance rad of it).
+       Choose it a few degrees above where the arm settles limp, never on its stops. -->
+  <xacro:arg name="rest_pose" default="0,0,0,0,0,0"/>
+  <xacro:arg name="rest_tolerance" default="0.08"/>
   <xacro:include filename="$(find piper_x_description)/urdf/piper_x_macro.xacro"/>
   <xacro:include filename="$(find piper_x_description)/urdf/piper_x.ros2_control.xacro"/>
 
@@ -15,5 +19,7 @@
   <xacro:piper_x_ros2_control name="$(arg prefix)piper_x" prefix="$(arg prefix)"
                               can_interface="$(arg can_interface)"
                               use_mock_hardware="$(arg use_mock_hardware)"
-                              with_gripper="$(arg with_gripper)"/>
+                              with_gripper="$(arg with_gripper)"
+                              rest_pose="$(arg rest_pose)"
+                              rest_tolerance="$(arg rest_tolerance)"/>
 </robot>

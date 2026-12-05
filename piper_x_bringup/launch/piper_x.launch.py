@@ -33,6 +33,8 @@ def generate_launch_description():
             PathJoinSubstitution([FindPackageShare("piper_x_description"), "urdf", "piper_x.urdf.xacro"]),
             " can_interface:=", can_interface,
             " use_mock_hardware:=", use_mock_hardware,
+            " rest_pose:=", LaunchConfiguration("rest_pose"),
+            " rest_tolerance:=", LaunchConfiguration("rest_tolerance"),
         ]),
         value_type=str,
     )
@@ -90,5 +92,10 @@ def generate_launch_description():
             description="Publish joint_states; read-only, so it also runs with hardware_state:=inactive",
         ),
         DeclareLaunchArgument("namespace", default_value="", description="ROS namespace for this arm"),
+        DeclareLaunchArgument(
+            "rest_pose", default_value="0,0,0,0,0,0",
+            description="Six joint angles (rad, comma-separated) where an idle arm is released",
+        ),
+        DeclareLaunchArgument("rest_tolerance", default_value="0.08", description="rad"),
         GroupAction(nodes),
     ])

@@ -44,8 +44,9 @@ bool parseBool(const std::string& v, bool def)
     return def;
 }
 
-bool parseSix(const std::string& text, std::array<double, 6>& out)
+bool parseSix(std::string text, std::array<double, 6>& out)
 {
+    std::replace(text.begin(), text.end(), ',', ' ');  // "a b c ..." or "a,b,c,..." (launch arguments)
     std::istringstream in(text);
     std::array<double, 6> v{};
     for (auto& x : v)
@@ -261,6 +262,20 @@ hardware_interface::CallbackReturn PiperHardware::on_configure(const rclcpp_life
         RCLCPP_ERROR(logger(), "Cannot open the arm on '%s': %s", can_interface_.c_str(), e.what());
         return hardware_interface::CallbackReturn::ERROR;
     }
+    conn_profile_limits_ = profile_.joint_limits_rad;
+    // The arm rests limp on its stops a few degrees outside the vendor limits (PiPER-X J2 >= 0,
+    // J3 <= 0). Widen each limit just far enough to reach the rest pose, so an idle arm is set down
+    // there before its drives are released instead of dropping the last degrees; never further.
+    if (release_at_rest_)
+        for (size_t j = 0; j < kArmJoints; ++j)
+        {
+            auto& lim = profile_.joint_limits_rad[j];
+            if (rest_pose_[j] < lim[0] || rest_pose_[j] > lim[1])
+                RCLCPP_INFO(logger(), "Joint %zu: limit [%.3f, %.3f] widened to include the rest pose %.3f", j + 1,
+                            lim[0], lim[1], rest_pose_[j]);
+            lim[0] = std::min(lim[0], rest_pose_[j]);
+            lim[1] = std::max(lim[1], rest_pose_[j]);
+        }
     if (!piper_->connectPort(/*can_init=*/false, /*piper_init=*/true, /*start_threads=*/true))
     {
         RCLCPP_ERROR(logger(), "Failed to open CAN port '%s'", can_interface_.c_str());
@@ -268,6 +283,37 @@ hardware_interface::CallbackReturn PiperHardware::on_configure(const rclcpp_life
         return hardware_interface::CallbackReturn::ERROR;
     }
     piper_->setNonBlockingSend(true); // write() must never stall on a full CAN queue
+
+    // The firmware enforces its own angle limits (0x474) and refuses targets past them, so a
+    // rest pose beyond the vendor range also needs the firmware limit moved: just past the rest
+    // pose (~1.2 deg margin, 0.1 deg units), the other side and the speed left as they are.
+    if (release_at_rest_)
+    {
+        const auto vendor = conn_profile_limits_;
+        constexpr int16_t kLeave = 0x7FFF;
+        const bool known = piper_->waitForMotorLimits();
+        const auto fw = piper_->getArmAllMotorAngleLimitMaxSpd();
+        for (size_t j = 0; j < kArmJoints; ++j)
+        {
+            const double rest_01deg = rest_pose_[j] * 1800.0 / M_PI;
+            const bool below = rest_pose_[j] < vendor[j][0], above = rest_pose_[j] > vendor[j][1];
+            if (!below && !above)
+                continue;
+            if (!known || !fw.is_valid)
+            {
+                RCLCPP_WARN(logger(), "Joint %zu: firmware limits unreadable; the rest pose may be out of reach", j + 1);
+                continue;
+            }
+            const auto& cur = fw.value.motor[j];
+            const auto lo = below ? static_cast<int16_t>(std::floor(rest_01deg) - 12) : kLeave;
+            const auto hi = above ? static_cast<int16_t>(std::ceil(rest_01deg) + 12) : kLeave;
+            if ((below && cur.min_angle_limit <= lo) || (above && cur.max_angle_limit >= hi))
+                continue; // already wide enough
+            piper_->setMotorAngleLimitsMaxSpeed(static_cast<piper_cpp::MotorIndex>(j + 1), hi, lo, cur.max_joint_spd);
+            RCLCPP_INFO(logger(), "Joint %zu: firmware limit set to %s %.1f deg to reach the rest pose", j + 1,
+                        below ? "min" : "max", (below ? lo : hi) / 10.0);
+        }
+    }
 
     // Drives left energised by an earlier session keep heating: release them if the arm is at rest.
     if (release_at_rest_)

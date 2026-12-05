@@ -134,6 +134,7 @@ private:
     // ---- hardware ----
     std::unique_ptr<piper_cpp::PiperInterfaceV2> piper_;
     piper_cpp::ArmProfile profile_;
+    std::array<std::array<double, 2>, 6> conn_profile_limits_{}; // vendor joint limits, before widening
     piper_cpp::FirmwareVersion firmware_;
     static piper_cpp::TransportFactory test_transport_factory_;
 

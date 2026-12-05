@@ -5,7 +5,8 @@
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:macro name="piper_x_ros2_control"
                params="name prefix:='' can_interface:=can0 use_mock_hardware:=false with_gripper:=true
-                       default_kp:='10 10 10 10 10 10' default_kd:='0.8 0.8 0.8 0.8 0.8 0.8'">
+                       default_kp:='10 10 10 10 10 10' default_kd:='0.8 0.8 0.8 0.8 0.8 0.8'
+                       rest_pose:='0 0 0 0 0 0' rest_tolerance:=0.08">
     <ros2_control name="${name}" type="system">
       <hardware>
         <xacro:if value="${use_mock_hardware}">
@@ -18,6 +19,8 @@
           <param name="arm_model">piper_x</param>
           <param name="default_kp">${default_kp}</param>
           <param name="default_kd">${default_kd}</param>
+          <param name="rest_pose">${rest_pose}</param>
+          <param name="rest_tolerance">${rest_tolerance}</param>
         </xacro:unless>
       </hardware>
       <xacro:macro name="arm_joint" params="n">
